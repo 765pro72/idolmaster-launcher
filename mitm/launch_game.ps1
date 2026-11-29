@@ -10,6 +10,7 @@ param(
     [switch]$OnlineProxy,
     [switch]$SkipCA,
     [switch]$Official,
+    [switch]$RestartLocalServices,
     [string]$UpdateReceiptPath
 )
 
@@ -24,6 +25,40 @@ function Save-UpdateProcess($processId) {
     if ($process) {
         @{pid=[int]$process.ProcessId; created=$process.CreationDate.ToUniversalTime().ToString('o'); exe=$process.ExecutablePath} |
             ConvertTo-Json -Compress | Add-Content -LiteralPath $UpdateReceiptPath -Encoding UTF8
+    }
+}
+
+function Update-GkmCastSelection([string]$SelectionPath, [string]$CatalogPath) {
+    if (!(Test-Path -LiteralPath $SelectionPath -PathType Leaf)) { return $true }
+
+    $pending = "$SelectionPath.$([Guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $lines = [IO.File]::ReadAllLines($SelectionPath)
+        if ($lines.Length -eq 0) { return $true }
+        $head = 0
+        if ($lines[0] -cmatch '\Atarget:[a-z0-9]{4}\z') { $head = 1 }
+        if ($lines.Length -ne (3 + $head)) { return $false }
+
+        $catalog = Get-Content -LiteralPath $CatalogPath -Encoding UTF8 -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($catalog.format -ne 1) { return $false }
+        $actor = $catalog.actors | Where-Object {
+            $_.face -ceq $lines[$head + 1] -and $_.hair -ceq $lines[$head + 2]
+        } | Select-Object -First 1
+        if (!$actor -or $actor.body -cnotmatch '\Amdl_chr_[a-z0-9-]+_body\z' -or $actor.body.Length -gt 126) { return $false }
+        if ($lines[$head] -ceq $actor.body) { return $true }
+
+        $lines[$head] = $actor.body
+        [IO.File]::WriteAllText($pending, ($lines -join "`n") + "`n", [Text.Encoding]::ASCII)
+        $backup = "$SelectionPath.before-role-only-$([Guid]::NewGuid().ToString('N'))"
+        [IO.File]::Replace($pending, $SelectionPath, $backup)
+        Write-Host '       已备份旧的 MV 搭配，换人时使用上台角色的默认造型。'
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ([IO.File]::Exists($pending)) {
+            Remove-Item -LiteralPath $pending -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -117,6 +152,16 @@ function Assert-GkmOperationActive {
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path      # ...\mitm
 $Root = Split-Path -Parent $Here                             # package root
 $ArgsFile = Join-Path $Root 'launch-args.json'
+if ($RestartLocalServices) {
+    try {
+        . (Join-Path $Here 'local_transport.ps1')
+        Start-GkmLocalTransport -Restart
+        exit 0
+    } catch {
+        Write-Host ('       [错误] ' + $_.Exception.Message) -ForegroundColor Red
+        exit 5
+    }
+}
 # GKM_PROXY_RECOVERY_20261114
 if ($Official -or $NoOfflineProxy -or $OnlineProxy) { & (Join-Path $Here 'launcher_proxy_state.ps1') -Restore }
 
@@ -413,71 +458,12 @@ function Get-GkmUpstreamProxy {
     return '127.0.0.1:7897'
 }
 
-# ---------- make sure the local MITM service is up ----------
-# Without this the hook DLL forwards every request to 127.0.0.1:18443 and the
-# game shows "通信エラー" because nothing is listening there.
-function Test-ServiceUp {
-    return [bool](Get-NetTCPConnection -LocalPort 18443 -State Listen -ErrorAction SilentlyContinue)
-}
-
-function Start-LocalService {
-    Assert-GkmOperationActive
-    $py = Join-Path $Root 'python\python.exe'
-    if (-not (Test-Path -LiteralPath $py)) {
-        Write-Host "       python not found: $py"
-        return $false
-    }
-    & $py (Join-Path $Here 'generate_local_certs.py')
-    if ($LASTEXITCODE -ne 0) { return $false }
-    if (Test-Path -LiteralPath (Join-Path $Root 'online-capture.flag')) {
-        # 在线抓取模式：真实转发官服，并把 Produce 响应落盘供分析
-        $env:GKM_MODE          = 'online'
-        $env:GKM_DUMP_PRODUCE  = '1'
-        $env:GKM_UPSTREAM_PROXY = Get-GkmUpstreamProxy
-        Write-Host '       [capture] ONLINE mode - forwarding to official server' -ForegroundColor Yellow
-    } else {
-        $env:GKM_MODE           = 'offline'
-        $env:GKM_UPSTREAM_PROXY = '127.0.0.1:1'
-        Remove-Item Env:GKM_DUMP_PRODUCE -ErrorAction SilentlyContinue
-    }
-    $env:GKM_STATIC_USER    = '1'
-    $env:GKM_MATCH          = 'exact'
-    $env:GKM_MITM_PORT      = '18443'
-    $env:GKM_H2C_PORT       = '18446'
-    $env:PYTHONIOENCODING   = 'utf-8'
-    $env:PYTHONUNBUFFERED   = '1'
-    Assert-GkmOperationActive
-    Start-Process -FilePath $py -ArgumentList 'cache_server.py' `
-        -WorkingDirectory $Here -WindowStyle Hidden -PassThru | ForEach-Object { Save-UpdateProcess $_.Id }
-    for ($i = 0; $i -lt 60; $i++) {
-        Start-Sleep -Milliseconds 500
-        if (Test-ServiceUp) { break }
-    }
-    # http1_bridge: hook 发来的是 HTTP/1.1 gRPC，翻译成 h2c 交给 cache_server(18446)
-    $bridgePy = Join-Path $Here 'http1_bridge.py'
-    $bridgeUp = [bool](Get-NetTCPConnection -LocalPort 18444 -State Listen -ErrorAction SilentlyContinue)
-    if (-not $bridgeUp -and (Test-Path -LiteralPath $bridgePy)) {
-        Assert-GkmOperationActive
-        Start-Process -FilePath $py -ArgumentList 'http1_bridge.py' `
-            -WorkingDirectory $Here -WindowStyle Hidden -PassThru | ForEach-Object { Save-UpdateProcess $_.Id }
-        for ($i = 0; $i -lt 40; $i++) {
-            Start-Sleep -Milliseconds 300
-            if (Get-NetTCPConnection -LocalPort 18444 -State Listen -ErrorAction SilentlyContinue) { break }
-        }
-    }
-    if (Test-ServiceUp) { return $true }
-    return $false
-}
-
-if (-not (Test-ServiceUp)) {
-    Write-Host '       local service is not running, starting it ...'
-    if (-not (Start-LocalService)) {
-        Write-Host '       [错误] 本地服务启动失败，请点面板的「重启本地服务」看具体报错'
-        exit 5
-    }
-    Write-Host '       local service is up (grpc 18443 / h2c 18446 / bridge 18444)'
-} else {
-    Write-Host '       local service already running'
+try {
+    . (Join-Path $Here 'local_transport.ps1')
+    Start-GkmLocalTransport
+} catch {
+    Write-Host ('       [错误] ' + $_.Exception.Message) -ForegroundColor Red
+    exit 5
 }
 
 # ---------- offline https proxy (Octo / Firebase / DMM) ----------
@@ -649,11 +635,12 @@ try {
         $isProxy = ($hProxy -and $hLive -eq $hProxy)
 
         if (-not $isProxy) {
-            # live 不是代理版 —— 可能是游戏更新覆盖了，也可能用户手动还原过
+            # 旧版代理的哈希与新版不同。它也不能被保存为原版 DLL。
+            $isPreviousProxy = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($liveDll)).Contains('yaha-proxy.log')
             if ((Test-Path -LiteralPath $origDll) -and $hLive -ne '') {
                 $hOrig = ''
                 try { $hOrig = (Get-FileHash -LiteralPath $origDll -Algorithm SHA256).Hash } catch { }
-                if ($hLive -ne $hOrig) {
+                if (!$isPreviousProxy -and $hLive -ne $hOrig) {
                     # live 既不是代理也不是旧原版 => 游戏更新换成了新原版，先更新备份
                     Copy-Item -LiteralPath $liveDll -Destination $origDll -Force
                     Write-Host '       [fix] 游戏文件已更新，刷新原版备份 (.orig.dll)'
@@ -699,6 +686,16 @@ if ($priorGameIds.Count -gt 0) {
 }
 try {
     Assert-GkmOperationActive
+    if (!$Capture -and !$NoOfflineProxy -and !$OnlineProxy -and !(Test-Path -LiteralPath (Join-Path $Root 'online-capture.flag')) -and
+        (Test-Path -LiteralPath (Join-Path $Root 'tools\live_cast_catalog.py'))) {
+        $castSelection = Join-Path $Here 'live-cast-selection.txt'
+        if (Update-GkmCastSelection $castSelection (Join-Path $Here 'live-cast-catalog.json')) {
+            $env:GKM_LIVE_CAST_SELECTION = $castSelection
+            $env:GKM_MODE = 'offline'
+        } else {
+            Write-Host '       MV 换人设置无法读取。本次按原阵容演出，可在启动器重新应用换人。' -ForegroundColor Yellow
+        }
+    }
     $gp = Start-Process -FilePath $a.exe_path -ArgumentList $gameArgs -WorkingDirectory $workDir -PassThru -ErrorAction Stop
 } catch {
     Write-Host ('       [错误] 无法启动游戏: ' + $_.Exception.Message) -ForegroundColor Red

@@ -113,7 +113,16 @@ static char *dupstr(const char *s, int n)
 }
 
 /* ---------------- 生命周期 ---------------- */
-__declspec(dllexport) void yaha_init_runtime(void) { lg("RUNTIME init"); }
+#ifdef GKM_LIVE_CAST
+#include "live_cast.c"
+#endif
+__declspec(dllexport) void yaha_init_runtime(void)
+{
+    lg("RUNTIME init");
+#ifdef GKM_LIVE_CAST
+    live_cast_init();
+#endif
+}
 __declspec(dllexport) void yaha_dispose_runtime(void *rt) { (void)rt; }
 
 __declspec(dllexport) void *yaha_init_context(void *runtime, cb_status s, cb_recv r, cb_done c)

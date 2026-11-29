@@ -56,7 +56,7 @@ def statement(reader, db, check, sql):
 
 
 def read_rows(reader, db, check, name):
-    if name not in ('Character', 'Costume'):
+    if name not in ('Character', 'Costume', 'CostumeHead'):
         raise ValueError('Unexpected offline compatibility table')
     ptr = ctypes.c_void_p
     reader._bind('sqlite3_column_blob', [ptr, ctypes.c_int], ptr)

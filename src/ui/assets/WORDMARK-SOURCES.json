@@ -1,0 +1,26 @@
+{
+  "gakumas": {
+    "file": "D:\\Downloads\\各种logo\\学马仕.png",
+    "size": [
+      4416,
+      1664
+    ],
+    "sha256": "b90c632dc05146810ce022f97fbeeb4a6a8ad008e671f55c60de574313db16a9"
+  },
+  "shiny": {
+    "file": "shiny-logo-hires.png",
+    "url": "https://shinycolors-song-for-prism.idolmaster-official.jp/assets/img/common/logo.png",
+    "size": [
+      881,
+      338
+    ],
+    "sha256": "60f24e465f78bababc862c741742970e9a465bc5c9fce3cca6f5c51fca65dddc",
+    "feather_reference": "D:\\Downloads\\各种logo\\da621d117ff5bcc80e5f172e71fe4523-topaz-enhance.png",
+    "feather_reference_sha256": "41ee185b9e76ec4e158daa4fc10206a06e6fe8c1bf5c1785c27c9d90a08168a9",
+    "feather_reference_size": [
+      5466,
+      2187
+    ],
+    "composition": "High-resolution feather brand with game-specific Song for Prism lettering; cleaned, themed vector adaptation"
+  }
+}

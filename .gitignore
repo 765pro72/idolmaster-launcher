@@ -8,5 +8,10 @@ mitm/cache/
 mitm/records/
 mitm/static_userget.bin
 mitm/dynamic-state.json
+mitm/live-cast-selection.txt*
+*.7z
+*.p12
+*.pfx
+*-key.pem
 launch-args.json
 game_path.txt

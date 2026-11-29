@@ -1,9 +1,10 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -113,6 +114,14 @@ static class MotionProfile {
     public static double Coast(double value){double t=Math.Max(0,Math.Min(1,value)),r=1-t;return 1-r*r*r*r*(1+4*t);}
     public static double Slide(double value){double t=Math.Max(0,Math.Min(1,value));return t*t*(3-2*t);}
     public static double Passage(double value){double t=Math.Max(0,Math.Min(1,value));return t*t*t*(10+t*(-15+6*t));}
+    public static double Spring(double value){
+        if(value<=0)return 0;
+        if(value>=1)return 1;
+        return 1-Math.Exp(-7.7*value)*(Math.Cos(11*value)+.7*Math.Sin(11*value));
+    }
+    public static float Follow(float current,float target,double elapsed,double response){
+        return current+(target-current)*(float)(1-Math.Exp(-elapsed/response));
+    }
 }
 // One native, opaque copy of a static scene. Geometry and text remain native-DPI;
 // the moving vector scene is drawn separately. No frame allocates another bitmap.
@@ -366,24 +375,42 @@ sealed class FramePump:IDisposable {
 class RoundBtn:Button {
     public float Density=1,Radius=9;
     public Color Fill,FillHover,Stroke;
-    public bool HasStroke=true,DirectionalArrow,ExternalLink;
+    public bool HasStroke=true,DirectionalArrow,ExternalLink,Magnetic;
     readonly Stopwatch navigation=new Stopwatch();System.Windows.Forms.Timer linkTimer;
+    readonly bool motion=SystemInformation.IsMenuAnimationEnabled;
     bool hover,down;float blend,press,pressVelocity;
+    PointF magnet,magnetTarget;
     public RoundBtn() {
         SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw,true);
         FlatStyle=FlatStyle.Flat;FlatAppearance.BorderSize=0;Cursor=Cursors.Hand;AccessibleRole=AccessibleRole.PushButton;
         MouseEnter+=delegate{hover=true;Invalidate();};
-        MouseLeave+=delegate{hover=false;down=false;Invalidate();};
+        MouseLeave+=delegate{hover=false;down=false;magnetTarget=PointF.Empty;Invalidate();};
         MouseDown+=delegate(object s,MouseEventArgs e){if(e.Button==MouseButtons.Left){down=true;Invalidate();}};
         MouseUp+=delegate{down=false;Invalidate();};
         KeyDown+=delegate(object sender,KeyEventArgs e){if(e.KeyCode==Keys.Space||e.KeyCode==Keys.Enter){down=true;Invalidate();}};
         KeyUp+=delegate{down=false;Invalidate();};
         LostFocus+=delegate{down=false;};
     }
+    protected override void OnMouseMove(MouseEventArgs e){
+        base.OnMouseMove(e);
+        if(!Magnetic||!motion||Width<1||Height<1)return;
+        magnetTarget=new PointF(Math.Max(-1,Math.Min(1,2f*e.X/Width-1)),Math.Max(-1,Math.Min(1,2f*e.Y/Height-1)));
+    }
     public void Advance(double dt) {
-        float target=hover&&Enabled?1:0;bool changed=Math.Abs(target-blend)>.001f;
-        blend+=(target-blend)*(float)(1-Math.Exp(-dt/.065));
+        float target=hover&&Enabled?1:0;
         float destination=down&&Enabled?1:0;
+        if(!motion){
+            if(blend!=target||press!=destination){blend=target;press=destination;Invalidate();}
+            return;
+        }
+        bool changed=Math.Abs(target-blend)>.001f;
+        blend=MotionProfile.Follow(blend,target,dt,.065);
+        if(Magnetic){
+            PointF targetPosition=hover&&Enabled?magnetTarget:PointF.Empty;
+            magnet.X=MotionProfile.Follow(magnet.X,targetPosition.X,dt,.072);
+            magnet.Y=MotionProfile.Follow(magnet.Y,targetPosition.Y,dt,.072);
+            changed|=Math.Abs(magnet.X-targetPosition.X)+Math.Abs(magnet.Y-targetPosition.Y)>.001f;
+        }
         int steps=Math.Max(1,(int)Math.Ceiling(Math.Min(.1,dt)/.004));float step=(float)Math.Min(.1,dt)/steps;
         for(int i=0;i<steps;i++){pressVelocity+=(420*(destination-press)-28*pressVelocity)*step;press+=pressVelocity*step;}
         if(changed||Math.Abs(destination-press)>.0005f||Math.Abs(pressVelocity)>.002f||navigation.IsRunning&&navigation.Elapsed.TotalSeconds<.85)Invalidate();
@@ -392,7 +419,10 @@ class RoundBtn:Button {
         Graphics g=e.Graphics;g.Clear(BackColor);g.SmoothingMode=SmoothingMode.AntiAlias;g.PixelOffsetMode=PixelOffsetMode.Half;
         float inset=press*(DirectionalArrow?2.4f:1.3f)*Density;
         float stroke=Math.Max(1,Density),edge=HasStroke?stroke/2f:.5f;
-        RectangleF r=new RectangleF(edge+inset,edge+inset*.55f,Width-edge*2-inset*2,Height-edge*2-inset*1.1f);Color fill=Enabled?UI.Blend(Fill,FillHover,blend):UI.Card;
+        float magnetX=Magnetic&&motion?magnet.X*3*Density:0,magnetY=Magnetic&&motion?magnet.Y*2*Density:0;
+        float margin=Magnetic&&motion?3*Density:0;
+        RectangleF r=new RectangleF(edge+inset+margin+magnetX,edge+inset*.55f+margin+magnetY,Width-(edge+inset+margin)*2,Height-edge*2-inset*1.1f-margin*2);Color fill=Enabled?UI.Blend(Fill,FillHover,blend):UI.Card;
+        if(r.Width<=0||r.Height<=0)return;
         using(GraphicsPath p=UI.Round(r,Radius*Density)) {
             using(Brush b=new SolidBrush(fill))g.FillPath(b,p);
             if(HasStroke)using(Pen pen=new Pen(Stroke,stroke))g.DrawPath(pen,p);
@@ -402,14 +432,14 @@ class RoundBtn:Button {
         text.Y+=(int)Math.Round(press*1.8f*Density);
         PaintLabel(g,text,fg);
         if(DirectionalArrow) {
-            GraphicsState state=g.Save();g.TranslateTransform(Width-46*Density+blend*5*Density,Height/2f);g.RotateTransform(UI.Axis);
+            GraphicsState state=g.Save();g.TranslateTransform(Width-46*Density+blend*5*Density+magnetX,Height/2f+magnetY);g.RotateTransform(UI.Axis);
             using(Pen p=new Pen(fg,2*Density)){g.DrawLine(p,-12*Density,0,12*Density,0);g.DrawLine(p,12*Density,0,5*Density,-7*Density);g.DrawLine(p,12*Density,0,5*Density,7*Density);}g.Restore(state);
         }
         if(ExternalLink){
             double t=navigation.IsRunning?navigation.Elapsed.TotalSeconds:2;
             float launch=t<.85?(float)Math.Sin(Math.Min(1,t/.85)*Math.PI):0;
             float move=blend*2+launch*3;
-            GraphicsState arrow=g.Save();g.TranslateTransform(Width-16*Density+move*Density,Height/2f-move*Density);
+            GraphicsState arrow=g.Save();g.TranslateTransform(Width-16*Density+move*Density+magnetX,Height/2f-move*Density+magnetY);
             using(Pen pen=new Pen(fg,1.25f*Density)){g.DrawLine(pen,-4*Density,4*Density,4*Density,-4*Density);g.DrawLine(pen,-2*Density,-4*Density,4*Density,-4*Density);g.DrawLine(pen,4*Density,-4*Density,4*Density,2*Density);}g.Restore(arrow);
             if(launch>.001f){
                 GraphicsState clip=g.Save();using(GraphicsPath shape=UI.Round(r,Radius*Density))g.SetClip(shape,CombineMode.Intersect);
@@ -431,7 +461,9 @@ class RoundBtn:Button {
     }
     protected virtual void PaintLabel(Graphics g,Rectangle bounds,Color color){bool left=UI.IsWabi&&!DirectionalArrow;if(left){bounds.X+=(int)(10*Density);bounds.Width-=(int)(10*Density);}TextRenderer.DrawText(g,Text,Font,bounds,color,(left?TextFormatFlags.Left:TextFormatFlags.HorizontalCenter)|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.NoPrefix);}
     public void Navigate(Action open){
-        if(linkTimer!=null)return;navigation.Restart();Invalidate();
+        if(linkTimer!=null)return;
+        if(!motion){open();return;}
+        navigation.Restart();Invalidate();
         linkTimer=new System.Windows.Forms.Timer();linkTimer.Interval=150;
         linkTimer.Tick+=delegate{
             System.Windows.Forms.Timer delay=linkTimer;linkTimer=null;delay.Stop();delay.Dispose();
@@ -1035,6 +1067,9 @@ sealed class StartupWindow:Form {
     readonly Font nameFont,bodyFont;readonly StagePass hero;
     const double FlightSeconds=1.42;
     readonly Stopwatch time=Stopwatch.StartNew(),fade=new Stopwatch(),travel=new Stopwatch(),settle=new Stopwatch();
+    static readonly string[] LoadingMessages={"正在准备舞台…","正在整理通行证…","正在布置启动台…","准备就绪"};
+    int visibleStage;
+    double stageChangedAt;
     HeroHandoff handoff;RectangleF flightFrom,flightTarget;Rectangle lastHeroDirty,lastEntryDirty;bool waitingLanding,landed,lastCaptionVisible=true;
     FramePump pump;bool completed,stopping,released;long paintCount;internal long PaintCount{get{return Interlocked.Read(ref paintCount);}}
     public StartupWindow(StartupScreen owner,string root,Point anchor,bool dark,bool bauhaus,bool reduced,bool hidden){
@@ -1074,6 +1109,8 @@ sealed class StartupWindow:Form {
     internal bool Landed{get{return landed;}}
     void TickFrame(){
         if(stopping||IsDisposed||Disposing)return;
+        int nextStage=Math.Min(3,Math.Max(0,owner.Stage));
+        if(nextStage!=visibleStage){visibleStage=nextStage;stageChangedAt=time.Elapsed.TotalSeconds;}
         if(!waitingLanding&&!landed)hero.PreviewTime=2.4+time.Elapsed.TotalSeconds;
         if(handoff!=null&&!waitingLanding&&!landed){
             double progress=Math.Min(1,travel.Elapsed.TotalSeconds/FlightSeconds);hero.SpinProgress=progress<1?progress:-1;
@@ -1081,7 +1118,7 @@ sealed class StartupWindow:Form {
         }
         if(landed&&settle.IsRunning&&settle.Elapsed.TotalSeconds>.055){CloseCompleted();return;}
         if(fade.IsRunning){
-            double alpha=1-fade.Elapsed.TotalSeconds/.18;
+            double alpha=1-MotionProfile.Passage(fade.Elapsed.TotalSeconds/.18);
             if(alpha<=0){CloseCompleted();return;}if(!hidden)Opacity=Math.Max(.01,alpha);
             return;
         }
@@ -1170,7 +1207,8 @@ sealed class StartupWindow:Form {
         float density=Math.Min(ClientSize.Width/1100f,ClientSize.Height/760f);
         g.TranslateTransform(ClientSize.Width/2f,ClientSize.Height/2f-30*density);g.ScaleTransform(density,density);
         double t=reduced?0:time.Elapsed.TotalSeconds,raw=handoff==null?0:Math.Min(1,travel.Elapsed.TotalSeconds/FlightSeconds);
-        float caption=(float)(handoff==null?1:Math.Pow(Math.Max(0,1-travel.Elapsed.TotalSeconds/.24),2));
+        float caption=handoff==null?1:1-(float)MotionProfile.Coast(travel.Elapsed.TotalSeconds/.24);
+        if(caption>0)DrawLoadingOrbits(g,t,caption);
         // The complete vector composition travels as one scene, including its satellites.
         g.ResetTransform();
         if(handoff!=null&&handoff.Layers!=null){
@@ -1184,16 +1222,32 @@ sealed class StartupWindow:Form {
         if(caption>0){using(Pen rule=new Pen(Color.FromArgb((int)(255*caption),line),1)){
             g.DrawLine(rule,-260,-192,260,-192);g.DrawLine(rule,-260,222,260,222);
         }
-        DrawCenter(g,"STAGE PASS",nameFont,Color.FromArgb((int)(255*caption),ink),new RectangleF(-240,142,480,28));
-        string[] messages={"正在准备舞台…","正在整理通行证…","正在布置启动台…","准备就绪"};
-        int stage=Math.Max(0,Math.Min(3,owner.Stage));
-        DrawCenter(g,messages[stage],bodyFont,Color.FromArgb((int)(255*caption),muted),new RectangleF(-240,178,480,24));
+        float heading=reduced?1:(float)MotionProfile.Coast((t-.025)/.28);
+        DrawCenter(g,"STAGE PASS",nameFont,Color.FromArgb((int)(255*caption*heading),ink),new RectangleF(-240,142+(1-heading)*9,480,28));
+        int stage=reduced?Math.Min(3,Math.Max(0,owner.Stage)):visibleStage;
+        float message=reduced?1:(float)MotionProfile.Coast((t-Math.Max(.085,stageChangedAt))/.23);
+        DrawCenter(g,LoadingMessages[stage],bodyFont,Color.FromArgb((int)(255*caption*message),muted),new RectangleF(-240,178+(1-message)*8,480,24));
         for(int i=0;i<3;i++){
-            int alpha=i<stage?230:i==stage?(reduced?150:(int)(135+80*(.5+.5*Math.Sin(t*4)))):45;
-            Fill(g,Color.FromArgb((int)(alpha*caption),accent),-58+i*42,244,32,3);
+            float reveal=reduced?1:(float)MotionProfile.Coast((t-.125-i*.036)/.28);
+            float progress=i<stage?1:i==stage?(reduced?.48f:.42f+.34f*(float)MotionProfile.Slide((t-stageChangedAt)/.48)):0;
+            Fill(g,Color.FromArgb((int)(45*caption*reveal),accent),-58+i*42,244,32*reveal,3);
+            if(progress>0)Fill(g,Color.FromArgb((int)(223*caption*reveal),accent),-58+i*42,244,32*reveal*progress,3);
         }
         }
         Interlocked.Increment(ref paintCount);if(pump!=null)pump.ObserveWork((Stopwatch.GetTimestamp()-start)*1000.0/Stopwatch.Frequency);
+    }
+    void DrawLoadingOrbits(Graphics g,double time,float opacity){
+        float travel=reduced?0:(float)Math.Sin(time*1.75),depth=reduced?0:(float)Math.Cos(time*1.25);
+        float highlight=reduced?1:(float)MotionProfile.Coast(time/.45);
+        using(Pen outer=new Pen(Color.FromArgb((int)(21*opacity*highlight),accent),1))
+        using(Pen inner=new Pen(Color.FromArgb((int)(30*opacity*highlight),accent),1)){
+            g.DrawEllipse(outer,-188+travel*13,-125+depth*4,376,187);
+            g.DrawEllipse(inner,-153-travel*8,-94-depth*5,306,134);
+        }
+        if(!reduced){
+            float theta=(float)(time*1.9);
+            Disk(g,Color.FromArgb((int)(103*opacity*highlight),accent),travel*13+188*(float)Math.Cos(theta),-31+depth*4+93*(float)Math.Sin(theta),2.3f);
+        }
     }
     static void DrawCenter(Graphics g,string text,Font font,Color color,RectangleF rect){
         using(Brush brush=new SolidBrush(color))
@@ -1275,7 +1329,7 @@ sealed class NavigationChrome:Control {
     protected override void OnPaint(PaintEventArgs e){
         Graphics g=e.Graphics;g.Clear(UI.Bg);g.TranslateTransform(Offset*Density,0);g.ScaleTransform(Density,Density);g.SmoothingMode=SmoothingMode.AntiAlias;
         using(Pen line=new Pen(UI.Border,1))g.DrawLine(line,48,82,LogicalWidth-48,82);
-        using(GraphicsPath track=UI.Round(new RectangleF(48,99,UI.IsWabi?(LogicalWidth-96)*5/12:558,48),UI.Corner+3))using(Brush fill=new SolidBrush(UI.Card))g.FillPath(fill,track);
+        using(GraphicsPath track=UI.Round(new RectangleF(48,99,UI.IsWabi?(LogicalWidth-96)*5/12:Game==GameExperience.Gakumas?669:558,48),UI.Corner+3))using(Brush fill=new SolidBrush(UI.Card))g.FillPath(fill,track);
         using(Font number=new Font(UI.IsWabi?UI.UprightLatin:UI.LatinFace,12,FontStyle.Bold,GraphicsUnit.Pixel))
         using(Font caption=new Font(UI.BodyFace,11,FontStyle.Regular,GraphicsUnit.Pixel))
         using(Brush accent=new SolidBrush(UI.Accent))using(Brush dim=new SolidBrush(UI.Dim)){
@@ -1307,7 +1361,7 @@ class ResourcePage:Control {
     internal ResourcePage(int kind,int game,Action<RoundBtn,int> navigate):this(kind){
         bool shiny=game==GameExperience.Shiny;
         this.navigate=navigate;Content=ResourceContent.For(kind,game);AccessibleName=Content.Name+"资源着陆页";
-        open=Button(Content.Links[0].Name,delegate{Hero.Busy=true;Hero.Spin();this.navigate(open,Kind);});open.ExternalLink=true;
+        open=Button(Content.Links[0].Name,delegate{Hero.Busy=true;Hero.Spin();this.navigate(open,Kind);});open.ExternalLink=true;open.Magnetic=true;
         if(Content.Links.Length==2){
             open.Text=Kind==1?"偶像大师官方":shiny?"闪耀色彩官网":"访问游戏官网";
             download=Button(Kind==1?"十六夜カズヤP":shiny?"闪耀色彩页游":"下载游戏",delegate{Hero.Busy=true;Hero.Spin();this.navigate(download,4);});download.ExternalLink=true;
@@ -1435,7 +1489,8 @@ class MainForm:Form {
     string Root,Mitm,Py,preferencePath,appearanceMode,dayStyle,accountAction="切到官方账号";
     const string YAHA="Cysharp.Net.Http.YetAnotherHttpHandler.Native";
     Dot dotSrv,dotGame;Label lblSrv,lblGame,lblSave;
-    RoundBtn btnPlay,btnUpdate,navHome,wiki,community,official,fan,more,brightness,homeDirectory,homeFind,copyLog,clearLog;NavigationChrome chrome;
+    RoundBtn btnPlay,btnUpdate,navHome,navCast,wiki,community,official,fan,more,brightness,homeDirectory,homeFind,copyLog,clearLog;NavigationChrome chrome;
+    LiveCastDialog liveCastPage;
     readonly ToolTip hints=new ToolTip{InitialDelay=450,ReshowDelay=100,AutoPopDelay=3500};
     TextBox txtOut,homePath;Label actionState,brand,edition,masthead,headline,logTitle;
     System.Windows.Forms.Timer timer;Process cur;volatile bool stoppingAllServices;int stopGeneration;StagePass stage;ContextMenuStrip activeMenu;
@@ -1491,6 +1546,9 @@ class MainForm:Form {
         chrome=new NavigationChrome();Controls.Add(chrome);
         brand=new GameLogo();brand.Click+=delegate{CycleGame();};Controls.Add(brand);edition=AddText("STAGE / 01");
         navHome=Action("主界面",delegate{ShowResource(HomePage);});
+        navCast=Action("MV 换人",delegate{
+            OpenLiveCast(!stoppingAllServices&&!preparing&&(cur==null||cur.HasExited)&&!GameRunning()&&!IsOfficialMode());
+        });
         wiki=Action("Wiki",delegate{ShowResource(0);});
         community=Action("bilibili",delegate{ShowResource(1);});
         official=Action("官网",delegate{ShowResource(2);});
@@ -1502,7 +1560,7 @@ class MainForm:Form {
         masthead=AddText("GAKUEN IDOLM@STER  /  LAUNCHER");headline=AddText("");
         homePath=new TextBox{ReadOnly=true,BorderStyle=BorderStyle.None,Text="选择 gakumas.exe 所在目录",AccessibleName="学园偶像大师游戏目录"};Controls.Add(homePath);homeDirectory=Action("选择",delegate{Action choose=GakumasDirectorySelectionRequested;if(choose!=null)choose();else if(!RenderMode)ChooseGameDirectory();});homeDirectory.AccessibleName="选择学园偶像大师游戏目录";hints.SetToolTip(homeDirectory,homeDirectory.AccessibleName);
         homeFind=Action("自动寻找",delegate{FindGameDirectory();});homeFind.AccessibleName="自动寻找学园偶像大师游戏目录";hints.SetToolTip(homeFind,"自动寻找并保存学园游戏目录");
-        btnPlay=Action("开始游戏",delegate{PrepareAndRun("launch","launch_game.ps1",!IsOfficialMode());});btnPlay.DirectionalArrow=true;
+        btnPlay=Action("开始游戏",delegate{PrepareAndRun("launch","launch_game.ps1",!IsOfficialMode());});btnPlay.DirectionalArrow=true;btnPlay.Magnetic=true;
         dotSrv=new Dot();dotGame=new Dot();Controls.Add(dotSrv);Controls.Add(dotGame);
         lblSrv=AddText("服务未启动");lblGame=AddText("游戏未运行");
         btnUpdate=Action("更新游戏内容   ↓",delegate{PrepareAndRun("update","grab_master.ps1",false);});
@@ -1514,7 +1572,7 @@ class MainForm:Form {
         foreach(RoundBtn tool in new[]{copyLog,clearLog}){Controls.Add(tool);buttons.Add(tool);hints.SetToolTip(tool,tool.AccessibleName);}
         lblSave=AddText("");lblSave.TextAlign=ContentAlignment.MiddleRight;
         brightness=Action("◐",delegate{ToggleAppearance();});brightness.AccessibleName="明暗模式";
-        foreach(Control header in new Control[]{brand,edition,navHome,official,community,wiki,fan,brightness,lblSave})chrome.Controls.Add(header);
+        foreach(Control header in new Control[]{brand,edition,navHome,navCast,official,community,wiki,fan,brightness,lblSave})chrome.Controls.Add(header);
         chrome.BringToFront();
         foreach(Control child in Controls)if(child!=chrome&&child!=stage){child.TextChanged+=delegate{InvalidateHomeBackdrop();};child.ForeColorChanged+=delegate{InvalidateHomeBackdrop();};child.EnabledChanged+=delegate{InvalidateHomeBackdrop();};}
         timer=new System.Windows.Forms.Timer();timer.Interval=2500;timer.Tick+=delegate{if(!startupPending&&themeReveal==null&&resourcePage==null){RefreshState();UpdateHomePath();}};
@@ -1602,12 +1660,16 @@ class MainForm:Form {
     }
     void UpdateChrome(){
         chrome.PageKind=resourcePage==null?-1:resourcePage.Kind;chrome.Shiny=shinyGame;chrome.Game=Game;chrome.BackColor=UI.Bg;
-        RoundBtn[] navigation={navHome,official,community,wiki,fan};int selected=PagePosition(resourcePage==null?-1:resourcePage.Kind);if(resourcePage!=null&&(resourcePage.Kind==6||resourcePage.Kind==7))selected=PagePosition(-1);
+        bool castVisible=Game==GameExperience.Gakumas;
+        navCast.Visible=castVisible;
+        RoundBtn[] navigation=castVisible?new[]{navHome,navCast,official,community,wiki,fan}:new[]{navHome,official,community,wiki,fan};
+        int selected=PagePosition(resourcePage==null?-1:resourcePage.Kind);if(resourcePage!=null&&(resourcePage.Kind==6||resourcePage.Kind==7))selected=PagePosition(-1);
+        if(castVisible)selected=liveCastPage!=null?1:selected>0?selected+1:selected;
         for(int i=0;i<navigation.Length;i++){
             RoundBtn item=navigation[i];item.TabIndex=i;item.ExternalLink=false;item.BackColor=UI.Card;item.Fill=i==selected?(UI.IsWabi&&!UI.IsDark?UI.C("BD9B69"):UI.IsBauhaus?UI.C("244E86"):UI.Accent):UI.Card;item.FillHover=i==selected?(UI.IsWabi&&!UI.IsDark?UI.C("C7A574"):UI.Blend(item.Fill,UI.Text,.12f)):UI.GhostH;
             item.HasStroke=false;item.ForeColor=i==selected?(UI.IsWabi&&!UI.IsDark?UI.C("1B304C"):UI.IsDark?UI.Bg:UI.C("FFF5DC")):UI.Text;item.Radius=UI.Corner;
         }
-        brightness.TabIndex=5;brand.TabIndex=6;brightness.Fill=UI.Bg;brightness.FillHover=UI.GhostH;brightness.HasStroke=false;brightness.ForeColor=UI.Text;
+        brightness.TabIndex=navigation.Length;brand.TabIndex=navigation.Length+1;brightness.Fill=UI.Bg;brightness.FillHover=UI.GhostH;brightness.HasStroke=false;brightness.ForeColor=UI.Text;
         ((GameLogo)brand).Shiny=shinyGame;((GameLogo)brand).Cgss=cgssGame;((GameLogo)brand).Million=millionGame;brand.AccessibleName=millionGame?"百万现场 Logo":cgssGame?"灰姑娘女孩 STARLIGHT STAGE Logo":shinyGame?"闪耀色彩 SONG FOR PRISM Logo":"学园偶像大师 Logo";wiki.Text=Game!=GameExperience.Gakumas?"剧情站":"Wiki";
         brand.BackColor=edition.BackColor=lblSave.BackColor=UI.Bg;brand.ForeColor=UI.Text;edition.ForeColor=UI.Dim;edition.Text=millionGame?"765 / MILLION LIVE!":cgssGame?"346 / CINDERELLA GIRLS":shinyGame?"283 / SONG FOR PRISM":"STAGE / 01";lblSave.Visible=resourcePage==null;chrome.Invalidate();
     }
@@ -1690,7 +1752,13 @@ class MainForm:Form {
     }
     void UpdateDisplay(){if(!shuttingDown&&pump!=null)pump.Rate=DisplayInfo.Refresh(this);}
     void UpdatePlayback(){if(!shuttingDown&&!IsDisposed&&!Disposing&&pump!=null)pump.SetActive(themeReveal==null&&Visible&&WindowState!=FormWindowState.Minimized&&(Form.ActiveForm==this||Game==GameExperience.Million));}
-    void Animate(double dt){if(shuttingDown||IsDisposed||Disposing)return;if(resourcePage!=null)resourcePage.Advance(dt);else stage.Advance();foreach(RoundBtn b in buttons)b.Advance(dt);if(entrance.Elapsed.TotalSeconds<1.4)Invalidate();}
+    void Animate(double dt){
+        if(shuttingDown||IsDisposed||Disposing)return;
+        if(liveCastPage!=null){liveCastPage.Advance(dt);AnimateChrome(dt);return;}
+        if(resourcePage!=null)resourcePage.Advance(dt);else stage.Advance();
+        foreach(RoundBtn b in buttons)b.Advance(dt);
+        if(entrance.Elapsed.TotalSeconds<1.4)Invalidate();
+    }
     void AnimateChrome(double dt){foreach(Control child in chrome.Controls){RoundBtn button=child as RoundBtn;if(button!=null)button.Advance(dt);}}
     static bool ContainsScreen(Control c,Point point){return c!=null&&!c.IsDisposed&&c.Visible&&c.RectangleToScreen(c.ClientRectangle).Contains(point);}
     static bool ContainsMenu(ToolStripDropDown menu,Point point){
@@ -1758,6 +1826,39 @@ class MainForm:Form {
         if(File.Exists(Path.Combine(Root,"out","local-master-activation","state.json"))){ToolStripMenuItem rollback=new ToolStripMenuItem("回退未确认的更新");rollback.Enabled=!busy&&!game;rollback.Click+=delegate{RunJob("rollback-master",ScriptArg("grab_master.ps1")+" -RollbackMaster");};menu.Items.Add(rollback);}
         RecolorMenu(menu);menu.Show(more,new Point(0,more.Height));
     }
+    void OpenLiveCast(bool canLaunch){
+        if(liveCastPage!=null||shuttingDown||startupPending||themeReveal!=null)return;
+        if(activeMenu!=null)activeMenu.Close();
+        bool animate=!RenderMode&&!SuppressReveal&&Visible&&SystemInformation.IsMenuAnimationEnabled;
+        Bitmap before=animate?SnapshotContent(false):null;
+        var wardrobe=new LiveCastDialog(Root,canLaunch,scale);
+        liveCastPage=wardrobe;
+        wardrobe.TopLevel=false;
+        wardrobe.FormBorderStyle=FormBorderStyle.None;
+        wardrobe.MinimumSize=Size.Empty;
+        wardrobe.Bounds=new Rectangle(0,ContentTop,ClientSize.Width,ClientSize.Height-ContentTop);
+        wardrobe.Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
+        wardrobe.LaunchRequested+=delegate{
+            wardrobe.Close();
+            PrepareAndRun("launch","launch_game.ps1",true);
+        };
+        wardrobe.FormClosed+=delegate{
+            Controls.Remove(wardrobe);liveCastPage=null;
+            if(!shuttingDown&&!Disposing){UpdateChrome();UpdatePlayback();}
+        };
+        Controls.Add(wardrobe);
+        wardrobe.BringToFront();
+        wardrobe.Show();
+        UpdateChrome();chrome.BringToFront();
+        if(before!=null){
+            Bitmap after=new Bitmap(wardrobe.Width,wardrobe.Height);
+            wardrobe.RenderSnapshot(after);
+            ThemeReveal reveal=new ThemeReveal(before,after,new Point(navCast.Left+navCast.Width/2,0),UI.Accent);
+            reveal.Bounds=wardrobe.Bounds;themeReveal=reveal;reveal.ChromeFrame=AnimateChrome;
+            Controls.Add(reveal);reveal.BringToFront();chrome.BringToFront();UpdatePlayback();
+            reveal.Start(delegate{if(themeReveal==reveal)themeReveal=null;Controls.Remove(reveal);UpdatePlayback();DrainNavigation();});
+        }
+    }
     void ApplyPalette(){
         BackColor=UI.Bg;ForeColor=UI.Text;foreach(Control c in Controls){c.BackColor=UI.Bg;c.ForeColor=UI.Text;}
         foreach(RoundBtn b in buttons){b.Fill=UI.Card;b.FillHover=UI.GhostH;b.Stroke=UI.Border;b.HasStroke=false;b.Radius=UI.Corner;}
@@ -1767,6 +1868,7 @@ class MainForm:Form {
         foreach(Label l in new[]{edition,masthead,lblSave,actionState,logTitle})l.ForeColor=UI.Dim;
         lblSrv.ForeColor=UI.Bad;dotSrv.DotColor=UI.Bad;lblGame.ForeColor=UI.Dim;dotGame.DotColor=UI.DotOff;
         txtOut.BackColor=UI.Blend(UI.Bg,UI.Card,.62f);txtOut.ForeColor=UI.Dim;headline.Text=UI.IsDark?"让这一刻，\n成为序章。":UI.IsBauhaus?"让热爱，\n有形可见。":"让下一场，\n立即开演。";
+        if(liveCastPage!=null)liveCastPage.ApplyTheme();
         UpdateSwitchHint();UpdateChrome();Invalidate(true);
     }
     void ApplyLayout(){
@@ -1777,7 +1879,12 @@ class MainForm:Form {
             HomeLayout home=new HomeLayout(lw,lh);mainX=48;right=lw-48;divider=home.Divider;float w=right-mainX;
             Put(brand,48,3,220,58,25,true);Put(edition,51,64,200,16,8,true);
             if(UI.IsWabi){float col=w/12;Put(navHome,48,103,col,40,10.5f,false);Put(official,48+col,103,col,40,10.5f,false);Put(community,48+2*col,103,col,40,10.5f,false);Put(wiki,48+3*col,103,col,40,10.5f,false);Put(fan,48+4*col,103,col,40,10.5f,false);}
-            else{Put(navHome,52,103,105,40,10.5f,false);Put(official,163,103,105,40,10.5f,false);Put(community,274,103,105,40,10.5f,false);Put(wiki,385,103,105,40,10.5f,false);Put(fan,496,103,105,40,10.5f,false);}
+            else{
+                bool cast=Game==GameExperience.Gakumas;int x=cast?111:0;
+                Put(navHome,52,103,105,40,10.5f,false);if(cast)Put(navCast,163,103,105,40,10.5f,false);
+                Put(official,163+x,103,105,40,10.5f,false);Put(community,274+x,103,105,40,10.5f,false);
+                Put(wiki,385+x,103,105,40,10.5f,false);Put(fan,496+x,103,105,40,10.5f,false);
+            }
             Put(brightness,right-38,20,38,42,13,false);
             chrome.Density=scale;chrome.Offset=ox;chrome.LogicalWidth=lw;chrome.SetBounds(0,0,ClientSize.Width,ContentTop);chrome.Invalidate();
             Put(masthead,48,174,home.LeftWidth,22,8.5f,true);Put(lblSave,right-260,143,260,16,8,false);
@@ -1790,7 +1897,9 @@ class MainForm:Form {
             Put(actionState,48,divider+17,w,25,9,false);Put(logTitle,48,divider+47,80,20,8,true);
             RectangleF copy=home.CopyLog,clear=home.ClearLog;Put(copyLog,copy.X,copy.Y,copy.Width,copy.Height,0,false);Put(clearLog,clear.X,clear.Y,clear.Width,clear.Height,0,false);
             RectangleF logBox=home.Log;Put(txtOut,logBox.X,logBox.Y,logBox.Width,logBox.Height,8.5f,false);
-            if(resourcePage!=null){resourcePage.Bounds=ClientRectangle;resourcePage.UpdateDpi(displayDpi);}chrome.BringToFront();
+            if(resourcePage!=null){resourcePage.Bounds=ClientRectangle;resourcePage.UpdateDpi(displayDpi);}
+            if(liveCastPage!=null)liveCastPage.Bounds=new Rectangle(0,ContentTop,ClientSize.Width,ClientSize.Height-ContentTop);
+            chrome.BringToFront();
             Invalidate(true);
         }finally{ResumeLayout(false);layingOut=false;}
     }
@@ -1853,6 +1962,7 @@ class MainForm:Form {
         if(shuttingDown||startupPending||resourcePage!=null&&!resourcePage.CanNavigate)return;navigationVersion++;
         if(themeReveal!=null){pendingGame=next;pendingResource=int.MinValue;return;}
         if(next==Game){pendingGame=null;return;}
+        if(liveCastPage!=null)liveCastPage.Close();
         pendingGame=null;pendingResource=int.MinValue;
         if(activeMenu!=null)activeMenu.Close();
         bool animate=!RenderMode&&!SuppressReveal&&Visible&&Opacity>.9&&Form.ActiveForm==this;
@@ -1911,6 +2021,7 @@ class MainForm:Form {
         if(kind==7&&Game!=GameExperience.Million){SelectGame(GameExperience.Million);return;}
         if(kind<0&&Game!=GameExperience.Gakumas){SelectGame(GameExperience.Gakumas);return;}
         if(themeReveal!=null){pendingResource=kind;pendingGame=null;return;}
+        if(liveCastPage!=null)liveCastPage.Close();
         pendingResource=int.MinValue;if(kind<0&&resourcePage==null||kind>=0&&resourcePage!=null&&resourcePage.Kind==kind)return;
         if(themeReveal!=null)themeReveal.Complete();if(activeMenu!=null)activeMenu.Close();
         ValidateResourceBackdrops();
@@ -2463,35 +2574,7 @@ class MainForm:Form {
 
     void RestartService()
     {
-        if(stoppingAllServices)return;
-        int generation=stopGeneration;
-        RunUtilityOperation(delegate{
-        try
-        {
-            KillCache();
-            ProcessStartInfo psi = new ProcessStartInfo(Py, "cache_server.py");
-            psi.WorkingDirectory = Mitm;
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.EnvironmentVariables["GKM_MODE"] = "offline";
-            psi.EnvironmentVariables["GKM_MATCH"] = "exact";
-            psi.EnvironmentVariables["GKM_MITM_PORT"] = "18443";
-            psi.EnvironmentVariables["GKM_H2C_PORT"] = "18444";
-            psi.EnvironmentVariables["GKM_UPSTREAM_PROXY"] = "127.0.0.1:1";
-            psi.EnvironmentVariables["GKM_STATIC_USER"] = "1";
-            psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
-            psi.EnvironmentVariables["PYTHONUNBUFFERED"] = "1";
-            if(stoppingAllServices||generation!=stopGeneration)return;
-            Process.Start(psi);
-            Say("已重启本地服务。");
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                Thread.Sleep(3000);
-                try { BeginInvoke(new Action(RefreshState)); } catch { }
-            });
-        }
-        catch (Exception ex) { Say(LauncherErrors.FailedToStart("restart",ex)); }
-    });
+        RunJob("restart", ScriptArg("launch_game.ps1") + " -RestartLocalServices");
     }
 
     List<string> CheckLayout(){
@@ -2612,14 +2695,14 @@ class MainForm:Form {
             form.SelectGame(false);form.hoverTarget=form.more;form.hoverAction=form.ShowUtilities;
             Point buttonPoint=form.more.PointToScreen(new Point(form.more.Width/2,form.more.Height/2));form.TryHoverOpen(buttonPoint);
             Expect(form.activeMenu!=null&&form.activeMenu.Visible,"More opens on hover",report,ref passed);
-            ToolStripMenuItem brightness=(ToolStripMenuItem)form.activeMenu.Items[3];brightness.ShowDropDown();Application.DoEvents();
+            ToolStripMenuItem brightness=form.activeMenu.Items.OfType<ToolStripMenuItem>().First(item=>item.Text=="明暗模式");brightness.ShowDropDown();Application.DoEvents();
             Expect(brightness.DropDown.Visible&&brightness.DropDownItems.Count==3,"brightness offers system, day and gold night",report,ref passed);
             Point childPoint=brightness.DropDown.PointToScreen(new Point(10,10));form.TryHoverClose(childPoint);
             Expect(form.activeMenu!=null&&form.activeMenu.Visible,"nested hover retains the parent menu",report,ref passed);
             ((ToolStripMenuItem)brightness.DropDownItems[2]).PerformClick();Application.DoEvents();Expect(UI.IsDark,"night menu action applies",report,ref passed);
             if(form.activeMenu!=null)form.activeMenu.Close();Application.DoEvents();
             ((GameLogo)form.brand).PerformClick();Application.DoEvents();
-            Expect(form.shinyGame&&UI.IsDark,"game selector preserves gold night",report,ref passed);
+            Expect(form.Game==GameExperience.Million&&UI.IsDark,"game selector preserves gold night",report,ref passed);
             if(form.activeMenu!=null)form.activeMenu.Close();Application.DoEvents();
             form.SetAppearanceMode("system",null);systemDark=false;form.SelectGame(false);form.FollowSystemAppearance();form.ActiveHero.PreviewTime=2.4;
             int[] rates={60,75,90,100,120,144,165,180,240,360,144,240,144,240};

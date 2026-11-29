@@ -476,6 +476,19 @@ def synchronize(root, cache, dry_run=False):
                 path = root / relative
                 payloads[relative] = content
                 before[relative] = path.read_bytes() if path.is_file() else None
+            if (root / 'tools/live_cast_catalog.py').is_file():
+                live_cast = load_module(Path(__file__).with_name('live_cast_catalog.py'), 'gkm_live_cast_catalog')
+                try:
+                    catalog = live_cast.prepare(game_dir, Path(cache).resolve(), chosen_master, integrity, lifecycle, wire)
+                except (KeyError, OSError, ValueError):
+                    print('  MV 换人名册未更新，继续使用已有名册。', flush=True)
+                else:
+                    relative = live_cast.OUTPUT
+                    path = root / relative
+                    previous = path.read_bytes() if path.is_file() else None
+                    content = lifecycle.json_bytes(catalog)
+                    if content != previous:
+                        payloads[relative], before[relative] = content, previous
             report.update(added_playable_characters=playable, live_hot_spring_costumes=costumes)
             print(f'  缺失偶像记录 {playable} 条，Live 温泉泳装 {costumes} 套。', flush=True)
             print('[3/4] 验证原有内容、等级及选择记录完整保留……', flush=True)
