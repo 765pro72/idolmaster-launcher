@@ -28,10 +28,9 @@ function Save-UpdateProcess($processId) {
     }
 }
 
-function Update-GkmCastSelection([string]$SelectionPath, [string]$CatalogPath) {
+function Test-GkmCastSelection([string]$SelectionPath, [string]$CatalogPath) {
     if (!(Test-Path -LiteralPath $SelectionPath -PathType Leaf)) { return $true }
 
-    $pending = "$SelectionPath.$([Guid]::NewGuid().ToString('N')).tmp"
     try {
         $lines = [IO.File]::ReadAllLines($SelectionPath)
         if ($lines.Length -eq 0) { return $true }
@@ -44,21 +43,17 @@ function Update-GkmCastSelection([string]$SelectionPath, [string]$CatalogPath) {
         $actor = $catalog.actors | Where-Object {
             $_.face -ceq $lines[$head + 1] -and $_.hair -ceq $lines[$head + 2]
         } | Select-Object -First 1
-        if (!$actor -or $actor.body -cnotmatch '\Amdl_chr_[a-z0-9-]+_body\z' -or $actor.body.Length -gt 126) { return $false }
-        if ($lines[$head] -ceq $actor.body) { return $true }
+        $body = $lines[$head]
+        if (!$actor -or $body -cnotmatch '\Amdl_chr_[a-z0-9-]+_body\z' -or $body.Length -gt 126) { return $false }
+        if ($body -ceq $actor.body) { return $true }
+        if ([string]::IsNullOrWhiteSpace($actor.id)) { return $false }
 
-        $lines[$head] = $actor.body
-        [IO.File]::WriteAllText($pending, ($lines -join "`n") + "`n", [Text.Encoding]::ASCII)
-        $backup = "$SelectionPath.before-role-only-$([Guid]::NewGuid().ToString('N'))"
-        [IO.File]::Replace($pending, $SelectionPath, $backup)
-        Write-Host '       已备份旧的 MV 搭配，换人时使用上台角色的默认造型。'
-        return $true
+        $costume = $catalog.costumes | Where-Object {
+            $_.body -ceq $body -and $_.owner -ceq $actor.id -and ![string]::IsNullOrWhiteSpace($_.name)
+        } | Select-Object -First 1
+        return $null -ne $costume
     } catch {
         return $false
-    } finally {
-        if ([IO.File]::Exists($pending)) {
-            Remove-Item -LiteralPath $pending -ErrorAction SilentlyContinue
-        }
     }
 }
 
@@ -689,11 +684,11 @@ try {
     if (!$Capture -and !$NoOfflineProxy -and !$OnlineProxy -and !(Test-Path -LiteralPath (Join-Path $Root 'online-capture.flag')) -and
         (Test-Path -LiteralPath (Join-Path $Root 'tools\live_cast_catalog.py'))) {
         $castSelection = Join-Path $Here 'live-cast-selection.txt'
-        if (Update-GkmCastSelection $castSelection (Join-Path $Here 'live-cast-catalog.json')) {
+        if (Test-GkmCastSelection $castSelection (Join-Path $Here 'live-cast-catalog.json')) {
             $env:GKM_LIVE_CAST_SELECTION = $castSelection
             $env:GKM_MODE = 'offline'
         } else {
-            Write-Host '       MV 换人设置无法读取。本次按原阵容演出，可在启动器重新应用换人。' -ForegroundColor Yellow
+            Write-Host '       保存的 MV 角色或服装不可用。本次按原阵容演出，请在启动器重新应用搭配。' -ForegroundColor Yellow
         }
     }
     $gp = Start-Process -FilePath $a.exe_path -ArgumentList $gameArgs -WorkingDirectory $workDir -PassThru -ErrorAction Stop

@@ -19,6 +19,7 @@ sealed class LiveCastDialog : Form
         public string body { get; set; }
         public string face { get; set; }
         public string hair { get; set; }
+        public string owner { get; set; }
         public bool story { get; set; }
         public override string ToString() { return name ?? id ?? ""; }
     }
@@ -27,7 +28,10 @@ sealed class LiveCastDialog : Form
     {
         public int format { get; set; }
         public Entry[] actors { get; set; }
+        public Entry[] costumes { get; set; }
     }
+
+    enum Picker { Target, Actor, Costume }
 
     readonly string selection;
     readonly float density;
@@ -35,7 +39,7 @@ sealed class LiveCastDialog : Form
     readonly Stopwatch clock = new Stopwatch();
     readonly Timer frames = new Timer { Interval = 16 };
     readonly ScrollableList actors = new ScrollableList();
-    readonly ActorTrigger actorTrigger, targetTrigger;
+    readonly ActorTrigger actorTrigger, targetTrigger, costumeTrigger;
     readonly ToolStripDropDown actorMenu;
     readonly ToolStripControlHost actorMenuHost;
     readonly Label status;
@@ -49,8 +53,10 @@ sealed class LiveCastDialog : Form
     double lastFrame, selectedAt = -1;
     int selectedActorIndex = -1;
     Entry[] replaceableActors = new Entry[0];
+    Entry[] costumeChoices = new Entry[0];
+    int selectedCostumeIndex = -1;
     string selectedTarget = "";
-    bool choosingTarget;
+    Picker activePicker;
     string appliedSelection = "";
     public event Action LaunchRequested;
 
@@ -90,38 +96,41 @@ sealed class LiveCastDialog : Form
         grid.SetColumnSpan(title, 2);
 
         var choices = new TableLayoutPanel {
-            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Margin = new Padding(0, 0, Px(18), 0)
+            Dock = DockStyle.Fill, AutoScroll = true, ColumnCount = 1, RowCount = 7, Margin = new Padding(0, 0, Px(18), 0)
         };
-        foreach (int height in new[] { 28, 48, 35, 48 })
+        foreach (int height in new[] { 28, 48, 35, 48, 35, 48 })
             choices.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(height)));
         choices.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         grid.Controls.Add(choices, 0, 1);
 
         var targetLabel = Caption("替换哪位偶像", 10, true);
         var actorLabel = Caption("让谁上台", 10, true);
-        targetLabel.Dock = actorLabel.Dock = DockStyle.Fill;
+        var costumeLabel = Caption("上台角色的服装", 10, true);
+        targetLabel.Dock = actorLabel.Dock = costumeLabel.Dock = DockStyle.Fill;
         targetLabel.Margin = new Padding(Px(2), 0, 0, 0);
-        actorLabel.Margin = new Padding(Px(2), Px(7), 0, 0);
+        actorLabel.Margin = costumeLabel.Margin = new Padding(Px(2), Px(7), 0, 0);
         choices.Controls.Add(targetLabel, 0, 0);
         choices.Controls.Add(actorLabel, 0, 2);
+        choices.Controls.Add(costumeLabel, 0, 4);
         targetTrigger = Trigger(targetLabel.Text, OpenTargetMenu);
         actorTrigger = Trigger(actorLabel.Text, OpenActorMenu);
-        targetTrigger.Margin = actorTrigger.Margin = new Padding(0, 0, 0, Px(4));
+        costumeTrigger = Trigger(costumeLabel.Text, delegate { OpenPicker(Picker.Costume); });
+        targetTrigger.Margin = actorTrigger.Margin = costumeTrigger.Margin = new Padding(0, 0, 0, Px(4));
         choices.Controls.Add(targetTrigger, 0, 1);
         choices.Controls.Add(actorTrigger, 0, 3);
+        choices.Controls.Add(costumeTrigger, 0, 5);
 
         actors.DrawMode = DrawMode.OwnerDrawFixed;
         actors.ItemHeight = Px(33);
         actors.IntegralHeight = false;
         actors.BorderStyle = BorderStyle.None;
         actors.Font = Font;
-        actors.DrawItem += DrawActor;
-        actors.AccessibleName = "出演角色";
+        actors.DrawItem += DrawPickerItem;
         actors.MouseClick += delegate(object sender, MouseEventArgs e) {
-            if (e.Button == MouseButtons.Left) CommitActor(actors.IndexFromPoint(e.Location));
+            if (e.Button == MouseButtons.Left) CommitChoice(actors.IndexFromPoint(e.Location));
         };
         actors.KeyDown += delegate(object sender, KeyEventArgs e) {
-            if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space) { CommitActor(actors.SelectedIndex); e.SuppressKeyPress = true; }
+            if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space) { CommitChoice(actors.SelectedIndex); e.SuppressKeyPress = true; }
             else if (e.KeyCode == Keys.Escape) { actorMenu.Close(); ActiveTrigger.Focus(); e.SuppressKeyPress = true; }
         };
         var popup = new PickerSurface(this);
@@ -148,10 +157,10 @@ sealed class LiveCastDialog : Form
         footer.SetColumnSpan(status, 2);
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, Margin = Padding.Empty };
         launch = Button("应用并开始游戏", true, delegate { Save(true, false); });
-        apply = Button("应用换人", !canLaunch, delegate { Save(false, false); });
+        apply = Button("应用搭配", !canLaunch, delegate { Save(false, false); });
         reset = Button("恢复原演出", false, delegate { Save(false, true); });
         back = Button("返回启动器", false, Close);
-        animatedButtons = new RoundBtn[] { targetTrigger, actorTrigger, apply, launch, reset, back };
+        animatedButtons = new RoundBtn[] { targetTrigger, actorTrigger, costumeTrigger, apply, launch, reset, back };
         footer.Controls.Add(back, 0, 1);
         actions.Controls.AddRange(new Control[] { launch, apply, reset });
         footer.Controls.Add(actions, 1, 1);
@@ -164,7 +173,16 @@ sealed class LiveCastDialog : Form
 
     Entry Actor { get { return catalog != null && selectedActorIndex >= 0 ? catalog.actors[selectedActorIndex] : null; } }
     Entry Target { get { return replaceableActors.FirstOrDefault(a => a.id == selectedTarget); } }
-    ActorTrigger ActiveTrigger { get { return choosingTarget ? targetTrigger : actorTrigger; } }
+    Entry Costume { get { return selectedCostumeIndex < 0 ? null : costumeChoices[selectedCostumeIndex]; } }
+    ActorTrigger ActiveTrigger
+    {
+        get
+        {
+            if (activePicker == Picker.Target) return targetTrigger;
+            if (activePicker == Picker.Costume) return costumeTrigger;
+            return actorTrigger;
+        }
+    }
     int Px(float value) { return Math.Max(1, (int)Math.Round(value * density)); }
     Padding PagePadding(int top) { return new Padding(Px(48), Px(top), Px(48), Px(14)); }
     static Color SurfaceFill { get { return UI.Blend(UI.Card, UI.IsDark ? UI.Bg : Color.White, UI.IsDark ? .17f : .56f); } }
@@ -201,6 +219,7 @@ sealed class LiveCastDialog : Form
 
     void LoadCatalog(string path)
     {
+        string savedBody = null;
         try
         {
             string[] saved = File.Exists(selection) ? File.ReadAllLines(selection) : new string[0];
@@ -209,6 +228,9 @@ sealed class LiveCastDialog : Form
             if (read == null || read.format != 1 || read.actors == null) throw new InvalidDataException();
             read.actors = read.actors.Where(a => a != null && !string.IsNullOrWhiteSpace(a.name) &&
                 Part(a.body, "body") && Part(a.face, "face") && Part(a.hair, "hair")).ToArray();
+            read.costumes = (read.costumes ?? new Entry[0]).Where(c => c != null &&
+                !string.IsNullOrWhiteSpace(c.name) && !string.IsNullOrWhiteSpace(c.owner) &&
+                Part(c.body, "body")).ToArray();
             if (read.actors.Length == 0) throw new InvalidDataException();
             catalog = read;
             replaceableActors = catalog.actors.Where(a => !a.story && a.id != null && Regex.IsMatch(a.id, @"\A[a-z0-9]{4}\z") &&
@@ -219,6 +241,7 @@ sealed class LiveCastDialog : Form
             {
                 if (head == 1) selectedTarget = saved[0].Substring(7);
                 selectedActorIndex = Array.FindIndex(catalog.actors, a => a.face == saved[head + 1] && a.hair == saved[head + 2]);
+                savedBody = saved[head];
             }
         }
         catch (Exception ex)
@@ -229,6 +252,7 @@ sealed class LiveCastDialog : Form
         }
         UpdateActorTrigger();
         UpdateTargetTrigger();
+        UpdateCostumes(savedBody);
         UpdateCastSummary();
     }
 
@@ -408,20 +432,30 @@ sealed class LiveCastDialog : Form
         }
     }
 
-    void OpenActorMenu() { OpenPicker(false); }
-    void OpenTargetMenu() { OpenPicker(true); }
+    void OpenActorMenu() { OpenPicker(Picker.Actor); }
+    void OpenTargetMenu() { OpenPicker(Picker.Target); }
 
-    void OpenPicker(bool target)
+    void OpenPicker(Picker picker)
     {
-        if (catalog == null || actorMenu.Visible) return;
-        choosingTarget = target;
+        if (catalog == null || actorMenu.Visible || picker == Picker.Costume && Costume == null) return;
+        activePicker = picker;
+        actors.AccessibleName = ActiveTrigger.AccessibleName;
         actors.BeginUpdate();
         try
         {
             actors.Items.Clear();
-            if (target) actors.Items.Add("全部偶像的 MV");
-            foreach (Entry actor in target ? replaceableActors : catalog.actors) actors.Items.Add(ActorLabel(actor));
-            actors.SelectedIndex = target ? Array.IndexOf(replaceableActors, Target) + 1 : selectedActorIndex;
+            if (picker == Picker.Costume)
+            {
+                for (int i = 0; i < costumeChoices.Length; i++) actors.Items.Add(CostumeLabel(i));
+                actors.SelectedIndex = selectedCostumeIndex;
+            }
+            else
+            {
+                bool target = picker == Picker.Target;
+                if (target) actors.Items.Add("全部偶像的 MV");
+                foreach (Entry actor in target ? replaceableActors : catalog.actors) actors.Items.Add(ActorLabel(actor));
+                actors.SelectedIndex = target ? Array.IndexOf(replaceableActors, Target) + 1 : selectedActorIndex;
+            }
         }
         finally { actors.EndUpdate(); }
         ActorTrigger trigger = ActiveTrigger;
@@ -437,20 +471,26 @@ sealed class LiveCastDialog : Form
         actors.Focus();
     }
 
-    void CommitActor(int index)
+    void CommitChoice(int index)
     {
         if (index < 0 || index >= actors.Items.Count) return;
         actorMenu.Close();
         ActiveTrigger.Focus();
-        if (choosingTarget)
+        if (activePicker == Picker.Target)
         {
             selectedTarget = index == 0 ? "" : replaceableActors[index - 1].id;
             UpdateTargetTrigger();
         }
-        else
+        else if (activePicker == Picker.Costume)
+        {
+            selectedCostumeIndex = index;
+            UpdateCostumeTrigger();
+        }
+        else if (index != selectedActorIndex)
         {
             selectedActorIndex = index;
             UpdateActorTrigger();
+            UpdateCostumes(null);
         }
         RefreshButtons();
         UpdateCastSummary();
@@ -464,13 +504,45 @@ sealed class LiveCastDialog : Form
 
     static string ActorLabel(Entry actor) { return actor.name + (actor.story ? "（剧情）" : ""); }
 
+    void UpdateCostumes(string savedBody)
+    {
+        Entry actor = Actor;
+        if (actor == null)
+        {
+            costumeChoices = new Entry[0];
+            selectedCostumeIndex = -1;
+        }
+        else
+        {
+            var defaultCostume = new Entry { body = actor.body, name = "默认造型" };
+            costumeChoices = new[] { defaultCostume }.Concat(catalog.costumes.Where(c => c.owner == actor.id))
+                .GroupBy(c => c.body).Select(group => group.First()).ToArray();
+            selectedCostumeIndex = Math.Max(0, Array.FindIndex(costumeChoices, c => c.body == savedBody));
+        }
+        UpdateCostumeTrigger();
+    }
+
+    string CostumeLabel(int index)
+    {
+        string name = costumeChoices[index].name;
+        if (index == 0 || costumeChoices.Skip(1).Count(c => c.name == name) == 1) return name;
+        int variant = costumeChoices.Skip(1).Take(index).Count(c => c.name == name);
+        return name + "（款式 " + variant + "）";
+    }
+
+    void UpdateCostumeTrigger()
+    {
+        costumeTrigger.Text = Costume == null ? "请先选择上台角色" : CostumeLabel(selectedCostumeIndex);
+        costumeTrigger.AccessibleDescription = costumeTrigger.Text;
+    }
+
     void UpdateTargetTrigger()
     {
         targetTrigger.Text = selectedTarget.Length == 0 ? "全部偶像的 MV" : Target == null ? "请选择替换目标" : Target.name;
         targetTrigger.AccessibleDescription = targetTrigger.Text;
     }
 
-    void DrawActor(object sender, DrawItemEventArgs e)
+    void DrawPickerItem(object sender, DrawItemEventArgs e)
     {
         bool highlighted = (e.State & DrawItemState.Selected) != 0;
         using (var background = new SolidBrush(SurfaceFill))
@@ -521,7 +593,7 @@ sealed class LiveCastDialog : Form
     }
 
     bool SamePerformer { get { return Target != null && Actor != null && Target.id == Actor.id; } }
-    bool CanApply { get { return Actor != null && (selectedTarget.Length == 0 || Target != null) && !SamePerformer; } }
+    bool CanApply { get { return Costume != null && (selectedTarget.Length == 0 || Target != null) && !SamePerformer; } }
     bool IsApplied { get { return CanApply && CastSelection(Actor) == appliedSelection; } }
 
     void RefreshButtons()
@@ -531,6 +603,7 @@ sealed class LiveCastDialog : Form
         launch.Visible = canLaunch;
         reset.Enabled = appliedSelection.Length != 0;
         actorTrigger.Enabled = targetTrigger.Enabled = catalog != null;
+        costumeTrigger.Enabled = costumeChoices.Length > 1;
     }
 
     void Save(bool startGame, bool clear)
@@ -571,7 +644,7 @@ sealed class LiveCastDialog : Form
 
     string CastSelection(Entry actor)
     {
-        string models = string.Join("\n", actor.body, actor.face, actor.hair) + "\n";
+        string models = string.Join("\n", Costume.body, actor.face, actor.hair) + "\n";
         return selectedTarget.Length == 0 ? models : "target:" + selectedTarget + "\n" + models;
     }
 
@@ -585,6 +658,7 @@ sealed class LiveCastDialog : Form
     {
         selectedAt = clock.Elapsed.TotalSeconds;
         stage.AccessibleDescription = targetTrigger.Text + " → " + actorTrigger.Text;
+        if (Costume != null) stage.AccessibleDescription += "，上台服装 " + costumeTrigger.Text;
         if (catalog == null)
             SetHint("角色名册不可用，请先执行一次本地更新。", UI.Bad);
         else if (SamePerformer)
@@ -592,11 +666,11 @@ sealed class LiveCastDialog : Form
         else if (selectedTarget.Length > 0 && Target == null)
             SetHint("原出演者已不在名册中，请重新选择。", UI.Dim);
         else if (Actor == null)
-            SetHint("选择原出演者和上台角色，再应用换人。", UI.Dim);
+            SetHint("选择原出演者和上台角色，再应用搭配。", UI.Dim);
         else if (IsApplied)
             SetHint("已应用。请到游戏的「名册 → 偶像 → P演出」播放对应的离线 MV。", UI.Ok);
         else
-            SetHint("选好后点击「应用换人」。", UI.Dim);
+            SetHint("选好后点击「应用搭配」。", UI.Dim);
         stage.Invalidate();
     }
 
@@ -743,7 +817,7 @@ sealed class LiveCastDialog : Form
                 int width = Width - 2 * inset;
                 DrawText(g, detail, new Rectangle(inset, y + page.Px(71), width, page.Px(22)), 9, false, UI.Dim);
                 if (page.Actor != null)
-                    DrawText(g, "使用" + page.Actor.name + "的默认造型。", new Rectangle(inset, y + page.Px(92), width, page.Px(22)), 9, false, UI.Dim);
+                    DrawText(g, "上台服装 · " + page.costumeTrigger.Text, new Rectangle(inset, y + page.Px(92), width, page.Px(22)), 9, false, UI.Dim);
             }
         }
 
