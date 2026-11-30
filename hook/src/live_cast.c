@@ -58,11 +58,12 @@ static int cast_part(const wchar_t *value, int length)
     return -1;
 }
 
-static BOOL cast_read_selection(FILE *f, char paths[3][128], char target[5], int *slot)
+static BOOL cast_read_selection(FILE *f, char paths[3][128], char target[5], int *slot, BOOL *named)
 {
     static const char *parts[] = {"_body", "_face", "_hair"};
     target[0] = 0;
     *slot = 0;
+    *named = FALSE;
     if (!fgets(paths[0], 128, f)) return FALSE;
     if (!strncmp(paths[0], "slot:", 5) || !strncmp(paths[0], "target:", 7)) {
         size_t n = strcspn(paths[0], "\r\n");
@@ -71,6 +72,7 @@ static BOOL cast_read_selection(FILE *f, char paths[3][128], char target[5], int
             if ((n != 7 && n != 11) || paths[0][5] < '1' || paths[0][5] > '5' || paths[0][6] != ':')
                 return FALSE;
             *slot = paths[0][5] - '1';
+            *named = n == 11;
         } else if (n != 11) return FALSE;
         for (size_t k = 7; k < n; k++) {
             char ch = paths[0][k];
@@ -96,25 +98,6 @@ static BOOL cast_read_selection(FILE *f, char paths[3][128], char target[5], int
     return TRUE;
 }
 
-static BOOL cast_load(int32_t index, char paths[3][128], char target[5])
-{
-    WCHAR path[32768];
-    DWORD length = GetEnvironmentVariableW(L"GKM_LIVE_CAST_SELECTION", path, ARRAYSIZE(path));
-    if (!length || length >= ARRAYSIZE(path)) return FALSE;
-    FILE *f = _wfopen(path, L"rb");
-    if (!f) return FALSE;
-    BOOL ok = FALSE;
-    int slot;
-    for (int i = 0; i < 5 && cast_read_selection(f, paths, target, &slot); i++) {
-        if (slot == index) {
-            ok = TRUE;
-            break;
-        }
-    }
-    fclose(f);
-    return ok;
-}
-
 static BOOL cast_face_matches(const wchar_t *face, int length, const char target[5])
 {
     if (!target[0]) return TRUE;
@@ -122,6 +105,32 @@ static BOOL cast_face_matches(const wchar_t *face, int length, const char target
     for (size_t i = 0; i < 4; i++)
         if (face[8 + i] != (wchar_t)target[i]) return FALSE;
     return TRUE;
+}
+
+static BOOL cast_load(int32_t index, const wchar_t *face, int length, char paths[3][128], char target[5])
+{
+    WCHAR path[32768];
+    DWORD path_length = GetEnvironmentVariableW(L"GKM_LIVE_CAST_SELECTION", path, ARRAYSIZE(path));
+    if (!path_length || path_length >= ARRAYSIZE(path)) return FALSE;
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return FALSE;
+    int priority = 0;
+    int slot;
+    BOOL named;
+    char rule_paths[3][128] = {{0}}, rule_target[5] = {0};
+    for (int i = 0; i < 5 && cast_read_selection(f, rule_paths, rule_target, &slot, &named); i++) {
+        if (!cast_face_matches(face, length, rule_target)) continue;
+        if (!named && slot != index) continue;
+        /* Some duets load actors in a different order than the roster. */
+        int rank = named ? (slot == index ? 3 : 2) : 1;
+        if (rank <= priority) continue;
+        memcpy(paths, rule_paths, sizeof(rule_paths));
+        memcpy(target, rule_target, sizeof(rule_target));
+        priority = rank;
+        if (priority == 3) break;
+    }
+    fclose(f);
+    return priority != 0;
 }
 
 static BOOL cast_picture_book(void *presenter)
@@ -133,6 +142,23 @@ static BOOL cast_picture_book(void *presenter)
     int32_t mode = 0;
     if (field) cast_read(fixed, field, &mode);
     return mode == 2 || mode == 3; /* PictureBook / RosterLive */
+}
+
+static void *cast_original_face(void *descriptor)
+{
+    void *assets = cast_ref(descriptor, "_assets");
+    BOOL ok;
+    void *count_result = cast_call(assets, "get_Count", 0, NULL, &ok);
+    if (!ok || !count_result) return NULL;
+    int count = *(int32_t *)cast_unbox(count_result);
+    if (count < 3 || count > 48) return NULL;
+    for (int32_t i = 0; i < count; i++) {
+        void *args[] = {&i};
+        void *asset = cast_call(assets, "get_Item", 1, args, &ok);
+        if (!ok) return NULL;
+        if (asset && cast_part(cast_chars(asset), cast_length(asset)) == 1) return asset;
+    }
+    return NULL;
 }
 
 static void *cast_replace(void *descriptor, char paths[3][128], const char target[5])
@@ -184,7 +210,8 @@ static void *cast_replace(void *descriptor, char paths[3][128], const char targe
 static void *cast_select(void *result, void *presenter, void *descriptor, int32_t index, const void *method)
 {
     char paths[3][128], target[5];
-    if (index >= 0 && index < 5 && cast_picture_book(presenter) && cast_load(index, paths, target)) {
+    void *face = index >= 0 && index < 5 && cast_picture_book(presenter) ? cast_original_face(descriptor) : NULL;
+    if (face && cast_load(index, cast_chars(face), cast_length(face), paths, target)) {
         void *replacement = cast_replace(descriptor, paths, target);
         if (replacement) {
             lg("MV cast slot=%d body=%s face=%s hair=%s target=%s", index + 1, paths[0], paths[1], paths[2], target[0] ? target : "any");

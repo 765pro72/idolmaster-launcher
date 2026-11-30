@@ -948,8 +948,9 @@ sealed class LiveCastDialog : Form
             }
             DrawRole(g, right, "换为", page.Actor == null ? "请选择角色" : page.Actor.name, true);
 
-            string detail = "第 " + page.selectedSlot + " 位表演者";
-            if (page.Target != null) detail += "为「" + page.Target.name + "」时应用。";
+            string detail = page.Target != null
+                ? "「" + page.Target.name + "」出演时应用，自动匹配顺位。"
+                : "应用到第 " + page.selectedSlot + " 位表演者。";
             if (Height >= y + page.Px(115))
             {
                 int width = Width - 2 * inset;
