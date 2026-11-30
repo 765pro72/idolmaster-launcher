@@ -1,4 +1,4 @@
-/* Offline Picture Book MV casting. Replace the models selected for slot one
+/* Offline Picture Book MV casting. Replace the models for each configured slot
    while leaving the original song, motion, timeline, and actor props intact. */
 #include <wchar.h>
 #include "MinHook.h"
@@ -58,20 +58,28 @@ static int cast_part(const wchar_t *value, int length)
     return -1;
 }
 
-static BOOL cast_read_selection(FILE *f, char paths[3][128], char target[5])
+static BOOL cast_read_selection(FILE *f, char paths[3][128], char target[5], int *slot)
 {
     static const char *parts[] = {"_body", "_face", "_hair"};
     target[0] = 0;
+    *slot = 0;
     if (!fgets(paths[0], 128, f)) return FALSE;
-    if (!strncmp(paths[0], "target:", 7)) {
+    if (!strncmp(paths[0], "slot:", 5) || !strncmp(paths[0], "target:", 7)) {
         size_t n = strcspn(paths[0], "\r\n");
-        if (n != 11 || paths[0][n] == 0) return FALSE;
+        if (paths[0][n] == 0) return FALSE;
+        if (paths[0][0] == 's') {
+            if ((n != 7 && n != 11) || paths[0][5] < '1' || paths[0][5] > '5' || paths[0][6] != ':')
+                return FALSE;
+            *slot = paths[0][5] - '1';
+        } else if (n != 11) return FALSE;
         for (size_t k = 7; k < n; k++) {
             char ch = paths[0][k];
             if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))) return FALSE;
         }
-        memcpy(target, paths[0] + 7, 4);
-        target[4] = 0;
+        if (n == 11) {
+            memcpy(target, paths[0] + 7, 4);
+            target[4] = 0;
+        }
         if (!fgets(paths[0], 128, f)) return FALSE;
     }
     for (int i = 0; i < 3; i++) {
@@ -88,14 +96,21 @@ static BOOL cast_read_selection(FILE *f, char paths[3][128], char target[5])
     return TRUE;
 }
 
-static BOOL cast_load(char paths[3][128], char target[5])
+static BOOL cast_load(int32_t index, char paths[3][128], char target[5])
 {
     WCHAR path[32768];
     DWORD length = GetEnvironmentVariableW(L"GKM_LIVE_CAST_SELECTION", path, ARRAYSIZE(path));
     if (!length || length >= ARRAYSIZE(path)) return FALSE;
     FILE *f = _wfopen(path, L"rb");
     if (!f) return FALSE;
-    BOOL ok = cast_read_selection(f, paths, target);
+    BOOL ok = FALSE;
+    int slot;
+    for (int i = 0; i < 5 && cast_read_selection(f, paths, target, &slot); i++) {
+        if (slot == index) {
+            ok = TRUE;
+            break;
+        }
+    }
     fclose(f);
     return ok;
 }
@@ -148,7 +163,6 @@ static void *cast_replace(void *descriptor, char paths[3][128], const char targe
             /* The original face identifies the idol even if their costume has another owner. */
             if (part == 1) {
                 if (!cast_face_matches(name, length, target)) return NULL;
-                if (paths[1][12] == '-' && cast_face_matches(name, length, paths[1] + 8)) return NULL;
             }
             asset = cast_string(paths[part]);
             if (!asset) return NULL;
@@ -170,10 +184,10 @@ static void *cast_replace(void *descriptor, char paths[3][128], const char targe
 static void *cast_select(void *result, void *presenter, void *descriptor, int32_t index, const void *method)
 {
     char paths[3][128], target[5];
-    if (index == 0 && cast_picture_book(presenter) && cast_load(paths, target)) {
+    if (index >= 0 && index < 5 && cast_picture_book(presenter) && cast_load(index, paths, target)) {
         void *replacement = cast_replace(descriptor, paths, target);
         if (replacement) {
-            lg("MV cast body=%s face=%s hair=%s target=%s", paths[0], paths[1], paths[2], target[0] ? target : "any");
+            lg("MV cast slot=%d body=%s face=%s hair=%s target=%s", index + 1, paths[0], paths[1], paths[2], target[0] ? target : "any");
             descriptor = replacement;
         }
     }

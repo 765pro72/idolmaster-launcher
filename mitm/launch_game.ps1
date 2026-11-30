@@ -34,24 +34,38 @@ function Test-GkmCastSelection([string]$SelectionPath, [string]$CatalogPath) {
     try {
         $lines = [IO.File]::ReadAllLines($SelectionPath)
         if ($lines.Length -eq 0) { return $true }
-        $head = 0
-        if ($lines[0] -cmatch '\Atarget:[a-z0-9]{4}\z') { $head = 1 }
-        if ($lines.Length -ne (3 + $head)) { return $false }
-
         $catalog = Get-Content -LiteralPath $CatalogPath -Encoding UTF8 -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
         if ($catalog.format -ne 1) { return $false }
-        $actor = $catalog.actors | Where-Object {
-            $_.face -ceq $lines[$head + 1] -and $_.hair -ceq $lines[$head + 2]
-        } | Select-Object -First 1
-        $body = $lines[$head]
-        if (!$actor -or $body -cnotmatch '\Amdl_chr_[a-z0-9-]+_body\z' -or $body.Length -gt 126) { return $false }
-        if ($body -ceq $actor.body) { return $true }
-        if ([string]::IsNullOrWhiteSpace($actor.id)) { return $false }
-
-        $costume = $catalog.costumes | Where-Object {
-            $_.body -ceq $body -and $_.owner -ceq $actor.id -and ![string]::IsNullOrWhiteSpace($_.name)
-        } | Select-Object -First 1
-        return $null -ne $costume
+        $starts = @()
+        if ($lines[0].StartsWith('slot:')) {
+            if ($lines.Length % 4 -ne 0 -or $lines.Length -gt 20) { return $false }
+            $seen = @{}
+            for ($i = 0; $i -lt $lines.Length; $i += 4) {
+                if ($lines[$i] -cnotmatch '\Aslot:([1-5]):(?:[a-z0-9]{4})?\z' -or $seen.ContainsKey($Matches[1])) { return $false }
+                $seen[$Matches[1]] = $true
+                $starts += ($i + 1)
+            }
+        } else {
+            $head = 0
+            if ($lines[0] -cmatch '\Atarget:[a-z0-9]{4}\z') { $head = 1 }
+            if ($lines.Length -ne (3 + $head)) { return $false }
+            $starts = @($head)
+        }
+        foreach ($start in $starts) {
+            $body, $face, $hair = $lines[$start..($start + 2)]
+            if ($body -cnotmatch '\Amdl_chr_[a-z0-9-]{1,113}_body\z' -or
+                $face -cnotmatch '\Amdl_chr_[a-z0-9-]{1,113}_face\z' -or
+                $hair -cnotmatch '\Amdl_chr_[a-z0-9-]{1,113}_hair\z') { return $false }
+            $actor = $catalog.actors | Where-Object { $_.face -ceq $face } | Select-Object -First 1
+            if (!$actor -or [string]::IsNullOrWhiteSpace($actor.id)) { return $false }
+            if ($hair -cne $actor.hair -and !($catalog.hairstyles | Where-Object {
+                $_.hair -ceq $hair -and $_.owner -ceq $actor.id
+            })) { return $false }
+            if ($body -cne $actor.body -and !($catalog.costumes | Where-Object {
+                $_.body -ceq $body -and $_.owner -ceq $actor.id -and ![string]::IsNullOrWhiteSpace($_.name)
+            })) { return $false }
+        }
+        return $true
     } catch {
         return $false
     }

@@ -92,15 +92,29 @@ def catalog(tables, resources, wire):
 
     cast = [actor for actor in characters.values()
             if all(PART.fullmatch(actor[part]) for part in ('body', 'face', 'hair'))]
+    cast_by_id = {actor['id']: actor for actor in cast}
+    hairstyles = {}
+    for ident, head in sorted(heads.items()):
+        owner, name, hair, face = (string(head, tag) for tag in (2, 3, 4, 5))
+        actor = cast_by_id.get(owner)
+        if (actor and face == actor['face'] and PART.fullmatch(hair)
+                and hair.startswith(f'mdl_chr_{owner}-') and hair.endswith('_hair')
+                and hair != actor['hair']):
+            hairstyles.setdefault((owner, hair), dict(name=name or ident, owner=owner, hair=hair))
     costumes = []
     for actor in cast:
         for costume in own[actor['id']]:
             costume['exclusive'] = bool(costume['motif']) and motif_owners[costume['motif']] == {actor['id']}
+            head = heads.get(f"costume_head_{costume['id']}", ())
+            hair = string(head, 4)
+            if (actor['id'], hair) in hairstyles:
+                costume['hair'] = hair
             costumes.append(costume)
     return {
         'format': 1,
         'actors': sorted(cast, key=lambda actor: (actor['story'], actor['id'])),
         'costumes': sorted(costumes, key=lambda costume: (costume['owner'], costume['order'], costume['id'])),
+        'hairstyles': list(hairstyles.values()),
         'unverified_story': [actor for actor in characters.values() if actor['story'] and actor not in cast],
     }
 
