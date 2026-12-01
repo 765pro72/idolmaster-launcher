@@ -199,6 +199,36 @@ def forge_lookup(path):
         log('FORGE err', type(e).__name__, e)
         return None
 
+
+OFFLINE_DMM_RECEIPT_API_TOKEN = b'local-offline-dmm-receipt-api-token-0000000000000000000000000000'
+
+
+def ensure_offline_system_check(rb):
+    """确保离线 /client.api.System/Check 包含非空 f11 (dmmGamesReceiptApiToken) 且无空白 f10。"""
+    if not rb or _unlock_mod is None:
+        return rb
+    try:
+        pt = _unlock_mod.decrypt_body(rb)
+        if pt is None:
+            return rb
+        flds = _unlock_mod.fields(pt)
+        has_token = any(fn == 11 and wt == 2 and ln > 0 for fn, wt, _, ln, _ in flds)
+        has_blank_f10 = any(fn == 10 and wt == 2 and ln == 0 for fn, wt, _, ln, _ in flds)
+        if has_token and not has_blank_f10:
+            return rb
+        kept = [
+            raw for fn, wt, raw, ln, _ in flds
+            if not (fn == 10 and wt == 2 and ln == 0)
+            and not (fn == 11 and not has_token)
+        ]
+        new_pt = b''.join(kept) + (b'' if has_token else _unlock_mod._ld(11, OFFLINE_DMM_RECEIPT_API_TOKEN))
+        patched = _unlock_mod.encrypt_body(new_pt)
+        log(f'SYSTEM-CHECK HEAL {len(rb)} -> {len(patched)} B (injected_f11={not has_token})')
+        return patched
+    except Exception as e:
+        log('SYSTEM-CHECK HEAL ERR:', type(e).__name__, e)
+        return rb
+
 def cache_lookup(path, body):
     """返回 (hit, entry)。
     策略由 GKM_MATCH 控制:
@@ -714,7 +744,7 @@ def handle_client(sock, addr, sslctx, use_tls=True):
                         log(f'#{cid} ACTIVE-MASTER {path} len={len(rb)}')
                     elif _frb is not None:
                         rh = {'content-type': 'application/grpc'}
-                        rb = _frb
+                        rb = ensure_offline_system_check(_frb) if path == '/client.api.System/Check' else _frb
                         src = 'FORGE'
                         status = 200
                         log(f'#{cid} FORGE {path} len={len(rb)}')
@@ -830,6 +860,8 @@ def handle_client(sock, addr, sslctx, use_tls=True):
                                     continue
                                 if path != '/client.api.StoryEvent/Top' and os.path.isfile(_fbf):
                                     _fb = open(_fbf, 'rb').read()
+                                    if path == '/client.api.System/Check':
+                                        _fb = ensure_offline_system_check(_fb)
                                     _pnote(_pseq, 'FALLBACK', _fb, 200)
                                     log(f'#{cid} OFFLINE-FALLBACK {_api} -> {len(_fb)} B')
                                     conn.send_headers(ev.stream_id,
@@ -1024,7 +1056,7 @@ def main():
             _recovery.recover_transaction(Path(_root))
         log('MASTER startup: interrupted publication recovered')
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(LEAF_CERT, LEAF_KEY)
+    ctx.load_cert_chain(os.path.relpath(LEAF_CERT), os.path.relpath(LEAF_KEY))
     try: ctx.set_alpn_protocols(['h2'])
     except Exception as e: log('alpn err', e)
 

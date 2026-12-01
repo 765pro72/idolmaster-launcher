@@ -14,6 +14,7 @@ import sys
 import threading
 import datetime
 import glob
+import json
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CERTS = os.path.join(HERE, 'certs')
@@ -207,7 +208,7 @@ def save(dirpath, name, data):
 
 def tls_server_ctx():
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(os.path.join(CERTS, 'chain.pem'), os.path.join(CERTS, 'leaf.key'))
+    ctx.load_cert_chain(os.path.relpath(os.path.join(CERTS, 'chain.pem')), os.path.relpath(os.path.join(CERTS, 'leaf.key')))
     ctx.set_alpn_protocols(['http/1.1'])
     return ctx
 
@@ -298,6 +299,35 @@ def record_exchange(tag, host, method, target, head, body, tls, chunked=False, p
     return rhead, rbody
 
 
+INT32_MAX = 2147483647
+SAFE_FIREBASE_EXPIRES_IN = '315360000'
+
+
+def _sanitize_firebase_json(raw):
+    """限制 expires_in / expiresIn 不超过 Int32.MaxValue，防止客户端解析溢出。"""
+    if not raw:
+        return raw
+    try:
+        data = json.loads(raw.decode('utf-8'))
+    except Exception:
+        return raw
+    if not isinstance(data, dict):
+        return raw
+    changed = False
+    for key in ('expires_in', 'expiresIn'):
+        if key in data:
+            try:
+                val = int(data[key])
+            except (TypeError, ValueError):
+                val = 0
+            if val <= 0 or val > INT32_MAX:
+                data[key] = SAFE_FIREBASE_EXPIRES_IN
+                changed = True
+    if not changed:
+        return raw
+    return json.dumps(data, separators=(',', ':')).encode('utf-8')
+
+
 def synthetic(host, method, target):
     """离线夹具：不联网，直接按 host/path 返回预置响应。"""
     fix = os.environ.get('GKM_FIXTURE_DIR') or os.path.join(HERE, 'offline')
@@ -333,7 +363,7 @@ def synthetic(host, method, target):
         log('OCTO catalog unavailable for %s; local installation needs an asset catalog' % route)
         return (b'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n', b'')
     if h == 'securetoken.googleapis.com' and target.startswith('/v1/token'):
-        b = read('firebase_token.json')
+        b = _sanitize_firebase_json(read('firebase_token.json'))
         if b:
             log('SYNTH firebase token -> %d B' % len(b))
             return ok('application/json; charset=UTF-8', b)
@@ -350,7 +380,7 @@ def synthetic(host, method, target):
             '/identitytoolkit/v3/relyingparty/getAccountInfo': 'firebase_lookup.json',
         }.get(path)
         if name:
-            b = read(name)
+            b = _sanitize_firebase_json(read(name))
             if b:
                 log('SYNTH firebase local fixture -> %d B' % len(b))
                 return ok('application/json; charset=UTF-8', b)
