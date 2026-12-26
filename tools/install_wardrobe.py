@@ -16,7 +16,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 EXE = "学マス启动器.exe"
 SCRIPTS = ("actors_sync", "actors_import", "actors_scan", "actors_rig", "actors_wardrobe",
-           "actors_live", "actors_profile", "actors_slots")
+           "actors_live", "actors_contour", "actors_repair", "actors_profile", "actors_slots")
 VIEWER = ("index.html", "stage.js", "three-LICENSE.txt", "WebView2-LICENSE.txt",
           "WebView2-NOTICE.txt", "Microsoft.Web.WebView2.Core.dll",
           "Microsoft.Web.WebView2.WinForms.dll", "ScspViewport.dll",

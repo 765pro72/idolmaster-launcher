@@ -26,6 +26,8 @@ if __name__ in ("__main__", "__mp_main__"):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import actors_wardrobe as wardrobe
+import actors_contour as contour
+import actors_repair as repair
 from actors_import import load, digest, atomic_json, inspect
 
 KIT_SHA = "31c7229576e8f3126439231d91806c60d9dc54a3d744a94f6070d8548b66b481"
@@ -33,6 +35,14 @@ VERSION = "scsp-direct-1"
 REQUIRED = ("SCSP.fbx", "SCSP.scsp", "SCSP.live", "SCSP.hair", "passed.json", "rig.log", "dynamics.json")
 CARD = re.compile(r"rig_[0-9a-f]{1,16}")
 MODULE = re.compile(r"m_(?:head|hair|acce|dress)_[a-z0-9_]{1,80}")
+
+
+class RejectedSource(ValueError):
+    """A verifier rejected this conversion before the publication step."""
+
+    def __init__(self, message, reason):
+        super().__init__(message)
+        self.reason = reason
 
 
 def check_kit(desktop):
@@ -75,7 +85,7 @@ def strand_aliases(segments, recognize):
 
 
 @lru_cache(maxsize=100)
-def describe(module, files):
+def describe(module, files, extensions=False):
     """Obtain the prefab name, display maps and real hair segment names."""
     import UnityPy
     env = UnityPy.load(*(wardrobe.read_asset(addr, root) for addr, root in files))
@@ -128,7 +138,7 @@ def describe(module, files):
     # Some four-series accessories are a second lock of hair rather
     # than an ornament. The glint lookup must cover their native UVs too.
     extras = {}
-    if module.startswith("m_acce_4"):
+    if module.startswith("m_acce_4") or (extensions and module.startswith("m_acce_")):
         for obj in env.objects:
             if obj.type.name != "SkinnedMeshRenderer" or matches[0] not in obj.assets_file.container:
                 continue
@@ -284,7 +294,7 @@ def bind_arm_seams(parts):
 
 
 @contextmanager
-def adapted(segments, align, reflection_inputs, optics):
+def adapted(segments, align, reflection_inputs, optics, *, modules=(), fixes=frozenset()):
     """Keep source curves, rig and surface tests intact. Scope input naming to one worker job."""
     import import_job
     import facewear
@@ -294,6 +304,12 @@ def adapted(segments, align, reflection_inputs, optics):
     import source_job
     import math
     import UnityPy
+    audit = {}
+    reference = {}
+    if fixes:
+        audit["steps"] = sorted(fixes)
+        optics["sourceRepair"] = audit
+
     class NamedSegment:
         def __init__(self, obj, name):
             self.source, self.name = obj, name
@@ -347,7 +363,13 @@ def adapted(segments, align, reflection_inputs, optics):
 
     def local_center(bundles, mesh_ids, radius):
         try:
-            return controller_center(bundles, mesh_ids, radius)
+            center = controller_center(bundles, mesh_ids, radius)
+            if "pivot" in fixes and sum(v * v for v in center) < .16:
+                paths = sorted(bundles.glob("*.bundle"))
+                pivot = repair.pivot_matrix(UnityPy.load(*map(str, paths)), mesh_ids)
+                center = tuple(map(float, (pivot @ [*center, 1.])[:3]))
+                audit["centerSource"] = "hairBind"
+            return center
         except (KeyError, ValueError) as ex:
             if ex.args != (0,) and "Expected one matching hair reflection controller" not in str(ex):
                 raise
@@ -404,7 +426,10 @@ def adapted(segments, align, reflection_inputs, optics):
                                 seams.append({"arm": pose.get("armSeam"), "skirt": pose.get("skirtAxis")})
                             except (ValueError, AttributeError):
                                 continue
-                    details = " ".join([summary, str(seams)[:430], *reports]).replace("\n", " ")
+                    cause = repair.log_cause(temp)
+                    details = " ".join([cause, summary, str(seams)[:430], *reports]).replace("\n", " ")
+                    if reason := repair.reason(cause):
+                        raise RejectedSource(details[:1400], reason) from ex
                     raise ValueError(details[:1400]) from ex
                 raise
 
@@ -415,6 +440,11 @@ def adapted(segments, align, reflection_inputs, optics):
             for arg in args:
                 p = Path(arg)
                 env.load_file(p.read_bytes(), name=p.name)
+            if fixes:
+                env = repair.select_renderers(env, modules, fixes, audit)
+            if "gloves" in fixes and not reference:
+                from actors_rig import anchors
+                reference.update(anchors(env))
             if "materialPairs" not in optics:
                 mats = {}
                 for obj in env.objects:
@@ -443,6 +473,11 @@ def adapted(segments, align, reflection_inputs, optics):
     renderer = scsp_materials.renderer_name
 
     def mesh_label(name, materials):
+        if fixes:
+            adjusted = repair.label(name, materials, fixes)
+            if adjusted:
+                audit.setdefault("rendererAliases", {})[name.lower()] = adjusted.lower()
+                return adjusted
         # These sections are sewn to the garment, not hair. Preserve their
         # original dress textures and bindings in both material passes.
         if (name.lower() in ("hair", "hair_bs_b") and materials and
@@ -468,7 +503,12 @@ def adapted(segments, align, reflection_inputs, optics):
         count = bind_arm_seams(stream.meshes)
         if count:
             optics["sharedArmWeights"] = count
-        for record in garment_surfaces(stream.meshes, optics):
+        records = garment_surfaces(stream.meshes, optics)
+        if fixes:
+            records = repair.prepare(records, fixes, audit, reference)
+            contour.fit(records, audit)
+            contour.primary_strand(records, audit)
+        for record in records:
             writer.part(*record)
 
     original_part = source_job.Writer.part
@@ -505,7 +545,12 @@ def adapted(segments, align, reflection_inputs, optics):
         if all(map(math.isfinite, center)) and (sum(x * x for x in center) >= 16 or center[1] < top - 4 * radius):
             center = controller()
             optics.setdefault("centerSource", "prefab")
-        return reflection_center(center, radius, meshes, controller)
+        center = reflection_center(center, radius, meshes, controller)
+        if fixes:
+            center, adapted_radius = repair.reflection(center, radius, meshes, controller, fixes, audit)
+            if radius != adapted_radius:
+                optics["controllerRadius"] = adapted_radius
+        return center
 
     scanning_hair = False
 
@@ -646,7 +691,7 @@ def eye_lighting(items):
     return dict(eyeInfluence=numbers, eyeHigh=next(iter(names))[1])
 
 
-def assemble(desktop, job, row, materials, revision):
+def assemble(desktop, job, row, materials, revision, *, fixes=frozenset()):
     import import_job
     source, media = job / "source", job / "media"
     source.mkdir(parents=True)
@@ -659,7 +704,7 @@ def assemble(desktop, job, row, materials, revision):
         if not MODULE.fullmatch(module):
             raise ValueError("Unexpected module key")
         items = tuple((addr, str(root)) for addr, root in materials[module])
-        prefab, textures, names, extra = describe(module, items)
+        prefab, textures, names, extra = describe(module, items, "extensions" in fixes)
         slot, _ = import_job.wardrobe.identify(prefab)
         if slot in parts:
             if slot != "headwear" or import_job.wardrobe.identify(parts[slot])[1] != import_job.wardrobe.identify(prefab)[1]:
@@ -746,18 +791,36 @@ def reuse(library, row, revision):
     stats = verify(folder, card)
     if "localSlots" in card:
         stats["slots"] = int(card["localSlots"]) & 15
+    if detail := card.get("localLighting", {}).get("sourceRepair"):
+        stats["repaired"] = detail["steps"]
     return dict(id=path.stem, **stats)
 
 
 def build(desktop, library, row, materials):
-    import import_job
-
     if not CARD.fullmatch(row["card"]["id"]):
         raise ValueError("Unexpected base card id")
     revision = revision_of(row, materials)
     previous = reuse(library, row, revision)
     if previous:
         return previous
+    fixes = set()
+    while True:
+        try:
+            return _publish(desktop, library, row, materials, revision, frozenset(fixes))
+        except RejectedSource as ex:
+            # Re-run from pristine sources only for a known verifier finding.
+            # Never retry an I/O, integrity or mismatched library failure.
+            code = ex.reason
+            if code == "sleeves" and code in fixes:
+                code = "palm"
+            if not code or code in fixes or len(fixes) >= 5:
+                raise
+            fixes.add(code)
+
+
+def _publish(desktop, library, row, materials, revision, fixes):
+    import import_job
+
     if shutil.disk_usage(library).free < 4 * 1024**3:
         raise OSError("Less than 4 GiB of free space")
     with tempfile.TemporaryDirectory(prefix="convert-", dir=library / "Work") as scratch:
@@ -765,16 +828,20 @@ def build(desktop, library, row, materials):
         job = work / "job"
         index = work / "External"
         shutil.copyfile(desktop / "ExternalReference.json", work / "ExternalReference.json")
-        parts, segments, reflection_inputs = assemble(desktop, job, row, materials, revision)
+        parts, segments, reflection_inputs = assemble(desktop, job, row, materials, revision, fixes=fixes)
         gc.collect()
         optics = eye_lighting(tuple(materials[row["modules"][0]])).copy()
-        with adapted(segments, row.get("align"), reflection_inputs, optics), redirect_stdout(io.StringIO()):
+        modules = row["modules"] + row["card"].get("accessories", [])
+        with adapted(segments, row.get("align"), reflection_inputs, optics,
+                     modules=modules, fixes=fixes), redirect_stdout(io.StringIO()):
             result = import_job.publish(index, job, parts)
         card = load(index / (result["id"] + ".json"))
         directory = Path(card["source"]).parent.resolve(strict=True)
         if directory.parent != work / "ExternalModels":
             raise ValueError("Unexpected package output location")
         stats = verify(directory, card)
+        if fixes:
+            stats["repaired"] = sorted(fixes)
         check = inspect(desktop, index)[result["id"]]
         stats["slots"] = int(check["mask"]) & 15
         if not (check["mask"] & wardrobe.BODY and check["canFace"] and check["canHair"]):
@@ -908,7 +975,8 @@ def convert(desktop, only, roster_only, workers, *, incremental=False, notify=No
         # restart must not re-run every rejected job or re-export valid models.
         # Keep the stamp independent of Git's Windows newline settings.
         adapter = sha256(b"\0".join(p.read_text(encoding="utf8").encode("utf8") for p in (
-            Path(__file__), Path(wardrobe.__file__), Path(__file__).with_name("actors_rig.py")))).hexdigest()
+            Path(__file__), Path(wardrobe.__file__), Path(repair.__file__), Path(contour.__file__),
+            Path(__file__).with_name("actors_rig.py")))).hexdigest()
         for row, mats in read_inputs(desktop, selected):
             key = row["module"]
             if row.get("retained"):

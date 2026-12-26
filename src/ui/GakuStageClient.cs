@@ -225,14 +225,25 @@ sealed class GakuStageClient : IDisposable
         object command = restore ? (object)new { version = 1, action = "take_off", selected.instance, selected.scene, selected.unique }
             : Outfit(selected, id, part, accessories);
         Request(command);
+        return WaitForLook(before, selected, singleLive, !restore && part == 0 ? 15000 : 5000, () => Read(false));
+    }
+
+    internal static Scene WaitForLook(Scene before, Actor selected, bool singleLive, int limitMs, Func<Scene> read) {
+        // The v1 reply acknowledges the request before the meshes and
+        // materials are ready. Keep polling the same actor without resending.
+        var elapsed = Stopwatch.StartNew();
         Scene state;
-        int tries = 0;
         do {
             Thread.Sleep(175);
-            state = Read(false);
-        } while (++tries < 12 && (state.busy || state.notice == before.notice));
+            state = read();
+            if (state.GameId != before.GameId || state.in_live != before.in_live)
+                throw new InvalidOperationException("游戏或场景已变化，请重新选择");
+            if (state.faulted || !state.admitted) break;
+        } while (elapsed.ElapsedMilliseconds < limitMs && (state.busy || state.notice == before.notice));
         state.EnsureReady(selected);
-        if (state.notice == before.notice)
+        if (singleLive && !state.SingleLiveReady)
+            throw new InvalidOperationException("当前演出人物已变化，请重新选择");
+        if (String.IsNullOrWhiteSpace(state.notice) || state.notice == before.notice)
             throw new InvalidOperationException("未收到新的换装结果，请先查看游戏画面");
         return state;
     }
