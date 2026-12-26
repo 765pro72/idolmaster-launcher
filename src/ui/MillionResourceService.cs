@@ -23,7 +23,7 @@ internal sealed class MillionResourceReply {
 // Pinned adapter resource commands; Node verifies the explicit game target.
 internal sealed class MillionResourceService {
     readonly object gate=new object();bool busy;Process active;
-    internal static string SettingsOverride;
+    internal static string SettingsOverride = null;
     internal bool Busy{get{lock(gate)return busy;}}
     internal int? ActiveProcessId{get{lock(gate){try{return active==null?(int?)null:active.Id;}catch{return null;}}}}
     static string Settings{get{return Path.Combine(SettingsOverride??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MLTDLauncher"),"adapter-location.json");}}

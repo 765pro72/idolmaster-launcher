@@ -1,0 +1,665 @@
+"""Index and convert local SCSP wardrobe data with GakuActors 1.1.0.
+
+Inputs are a supplied CatalogV1 and plain UnityFS model bundles. No game
+executable, credentials, network service, raw game cache writes or Blender
+are needed. Existing cards are preserved; each published model must first
+pass the converter's real independent outfit test.
+"""
+import argparse
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from functools import lru_cache
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+
+from actors_import import BODY, CONVERTER_SHA, atomic_json, digest, inspect, load, one, register
+
+TOOLS = {
+    "source_job.py": "79a1a8c80b6d9e047b0de33af4f0ec707e85ca19fc0cb140f73a80913cdbc69e",
+    "source_skin.py": "92f6226c6408be55fc265c81a38e7b0a8d54733dca850daefe93ea47a2f9edcc",
+    "source_face.py": "80caa77f4414f3f2565e9730e47ada0d8bc8664d7fff833ca65d81bc713bf936",
+    "scsp_materials.py": "746e65baec912a07690d6528bbf7131d7227b09b143b4a18a6916206a2d834f4",
+}
+REFERENCE_SHA = "37a23a4878d80f55ad6b8886438a8a7712939ce9c4e7c7f96279c6dc46d34e1e"
+FORMAT = 1
+
+
+def contained(root, name):
+    child = (root / name).resolve()
+    if not child.is_relative_to(root):
+        raise ValueError(f"Path outside data directory: {name}")
+    return child
+
+
+def check_tools(desktop):
+    tools = desktop / "Import" / "tools" / "ExternalModel"
+    files = {tools / k: v for k, v in TOOLS.items()}
+    files[desktop / "GakuActors.Convert.exe"] = CONVERTER_SHA
+    files[desktop / "ExternalReference.json"] = REFERENCE_SHA
+    fit = desktop / "ModelPreview" / "GakuActors.Fit.exe"
+    if fit.exists():
+        files[fit] = CONVERTER_SHA
+    for path, expected in files.items():
+        if not path.resolve().is_relative_to(desktop) or digest(path) != expected:
+            raise ValueError(f"Unexpected file in GakuActors distribution: {path.name}")
+    return tools
+
+
+def inventory(roots):
+    files = {}
+    for root in roots:
+        for folder in root.iterdir():
+            if not re.fullmatch("[A-Z2-7]{2}", folder.name) or folder.is_symlink() or not folder.is_dir():
+                continue
+            if not folder.resolve().is_relative_to(root):
+                continue
+            with os.scandir(folder) as entries:
+                for item in entries:
+                    if (item.name.startswith(folder.name) and re.fullmatch("[A-Z2-7]{26}", item.name)
+                            and item.is_file(follow_symlinks=False)):
+                        files.setdefault(item.name, str(root))
+    return files
+
+
+def plan(catalog, files, native=None, names=None):
+    # The live cache supplies geometry and dependency names. CatalogV1 only
+    # adds friendly labels, set relationships and original accessory choices.
+    native = native or {}
+    names = names or {}
+    ui = load(catalog / "catalog_ui.json") if catalog else {
+        "characters": [], "costumeSets": [], "hairstyles": [], "accessories": [], "costumes": []}
+    locations = load(catalog / "module_shard_index.json") if catalog else {}
+    mapping = load(catalog / "bundles_map.json") if catalog else {}
+    shard = lru_cache(maxsize=128)(load)
+
+    @lru_cache(maxsize=None)
+    def inputs(module):
+        fresh = native.get(module)
+        if module in locations:
+            spec = shard(contained(catalog, locations[module]))[module]
+            parts = [spec["prefabBundle"], *spec["deps"]]
+            missing = tuple(k for k in parts if mapping.get(k) not in files)
+            if (fresh is None or fresh["missing"] or
+                    (not missing and fresh["prefab"] == mapping.get(parts[0]))):
+                return tuple(mapping[k] for k in parts if mapping.get(k) in files), missing
+        if not fresh:
+            return (), (module,)
+        missing = tuple(fresh["missing"]) + tuple(a for a in fresh["bundles"] if a not in files)
+        return tuple(a for a in fresh["bundles"] if a in files), missing
+
+    characters = {v["id"]: v for v in ui["characters"]}
+    sets = {v["costumeId"]: v for v in ui["costumeSets"]}
+    hairs = {v["id"]: v for v in ui["hairstyles"]}
+    accessories = {v["id"]: v for v in ui["accessories"]}
+    groups = defaultdict(list)
+    for v in ui["costumes"]:
+        code = v["dressModule"]
+        if not re.fullmatch(r"m_dress_[A-Za-z0-9_]{1,64}", code):
+            raise ValueError("Invalid wardrobe module")
+        groups[code].append(v)
+
+    # Unknown native names have no verified owner. Use the first available
+    # head as a neutral preview, keeping the code as the label. No costume ID
+    # or character attribution is invented for these rows.
+    native_heads = {}
+    for module in sorted(native):
+        match = re.fullmatch(r"m_head_([0-9]{2})", module)
+        if match and not inputs(module)[1]:
+            identifier = int(match.group(1))
+            native_heads[identifier] = module
+    native_hair = {}
+    for module in sorted(native):
+        match = re.fullmatch(r"m_hair_([0-9]{2})_[a-z0-9_]+", module)
+        if match and not inputs(module)[1] and int(match.group(1)) in native_heads:
+            native_hair.setdefault(int(match.group(1)), module)
+
+    def choose(row):
+        char = characters[row["charaId"]]
+        head = char["headModule"]
+        preset = sets.get(row["id"], {})
+        hair = hairs.get(preset.get("hairstyleId"), {})
+        fallback = False
+        if not hair or inputs(hair["hairModule"])[1]:
+            hair = next((h for h in ui["hairstyles"] if h["charaId"] == char["id"]
+                         and not inputs(h["hairModule"])[1]), {})
+            fallback = True
+        style = hair.get("hairModule", "")
+        optional = list(hair.get("hairAcceModules", []))
+        optional.extend(accessories[k]["acceModule"] for k in preset.get("accessoryIds", []) if k in accessories)
+        omitted = [x for x in optional if inputs(x)[1]]
+        modules = [head, style, row["dressModule"]]
+        extras = sorted(set(optional) - set(omitted))
+        missing = sorted(set(k for m in modules for k in inputs(m)[1]))
+        if fallback:
+            omitted.append("default-hair")
+        return dict(performer=char["nameZh"], character=char["id"], modules=modules,
+                    extras=extras, omitted=omitted, missing=missing, costumeId=row["id"],
+                    costume=row.get("shortName") or row["dressModule"])
+
+    for code, variants in groups.items():
+        # Prefer an intact native preset, keeping aliases for shared bodies.
+        candidates = [choose(v) for v in variants]
+        row = min(candidates, key=lambda x: (len(x["missing"]), len(x["omitted"]), x["costumeId"]))
+        row["module"] = code
+        row["aliases"] = [dict(id=x["id"], character=x["charaId"],
+                               name=characters[x["charaId"]]["nameZh"], title=x.get("shortName", ""),
+                               live=bool(x.get("isWearableLive")), switches=x.get("switchIds", []))
+                          for x in variants]
+        components = {m: sorted(set(inputs(m)[0])) for m in row["modules"] + row["extras"]}
+        row["key"] = sha256(json.dumps([FORMAT, components], sort_keys=True).encode()).hexdigest()[:16]
+        row["status"] = "missing" if row["missing"] else "available"
+        yield row, {k: [(a, files[a]) for a in v] for k, v in components.items()}
+
+    if not native_hair:
+        return
+    # Discover only exact wardrobe/performer pairs when CatalogV1 has no
+    # preset yet. A shared fabric or similar series name is not an identity.
+    add_ons = defaultdict(list)
+    hair_sets = defaultdict(list)
+    for name in sorted(native):
+        part = re.fullmatch(r"m_acce_[01234789]([0-9]{4})_([a-z0-9]+)_(00|all|[lr]1)_([0-9]{2})", name)
+        if part:
+            add_ons[part[1], part[2], int(part[4])].append(name)
+        hair = re.fullmatch(r"m_hair_([0-9]{2})_[0-9]{3}_4([0-9]{4})", name)
+        if hair:
+            hair_sets[int(hair[1]), hair[2]].append(name)
+    for code in sorted(native.keys() - groups.keys()):
+        match = re.fullmatch(r"m_dress_([0-9]{4,6})_([a-z0-9_]{1,50})", code)
+        if not match:
+            continue
+        prefix = re.match(r"^([0-9]{2})[a-z]", match[2])
+        hint = int(prefix[1]) if prefix else None
+        host = hint if hint in native_hair and hint in names else min(native_hair)
+        # Do not claim that a common or unidentified dress belongs to the
+        # character currently modelling it. Keep track of temporary fallbacks.
+        model_only = hint != host
+        style = native_hair[host]
+        extras, omitted = [], []
+        if hint == host and match[2].endswith("_00"):
+            options = hair_sets[host, match[1]]
+            if len(options) == 1:
+                if not inputs(options[0])[1]:
+                    style = options[0]
+                else:
+                    omitted.append(options[0])
+            for item in add_ons[match[1], match[2][:-3], host]:
+                (omitted if inputs(item)[1] else extras).append(item)
+        tokens = [native_heads[host], style, code]
+        label = code.removeprefix("m_dress_").upper()
+        missing = list(inputs(code)[1])
+        components = {m: sorted(set(inputs(m)[0])) for m in tokens + extras}
+        version = sha256(json.dumps([FORMAT, components], sort_keys=True).encode()).hexdigest()[:16]
+        row = dict(module=code, performer=names.get(host, "SCSP"), character=host, modules=tokens,
+                   costumeId=0, costume=label, key=version, missing=missing, extras=extras, omitted=omitted,
+                   aliases=[], unlisted=True, modelOnly=model_only,
+                   status="missing" if missing else "available")
+        # Complete producer NPCs include their own face and a taller rest
+        # skeleton. Keep them visible in the audit, never join them to an
+        # idol head or publish an apparently successful double-headed card.
+        if match[2].startswith("91pm"):
+            row.update(status="incompatible", performer="SCSP", character=91,
+                       reason="制作人整身模型，使用独立骨架")
+        yield row, {k: [(a, files[a]) for a in v] for k, v in components.items()}
+
+
+def plain_bundle(blob):
+    if blob.startswith(b"\xba\x01\x00\x00UnityFS\0"):
+        blob = blob[4:]
+    if not blob.startswith(b"UnityFS\0"):
+        raise ValueError("Only plain UnityFS model bundles are supported")
+    return blob
+
+
+@lru_cache(maxsize=96)
+def read_asset(addr, folder):
+    if not re.fullmatch("[A-Z2-7]{26}", addr):
+        raise ValueError("Unexpected bundle identifier")
+    file = contained(Path(folder), Path(addr[:2]) / addr)
+    if not 0 < file.stat().st_size < 256 * 1024**2:
+        raise ValueError("Unexpected bundle size")
+    return plain_bundle(file.read_bytes())
+
+
+def stage(source, items):
+    for addr, folder in items:
+        target = source / addr
+        if not target.exists():
+            target.write_bytes(read_asset(addr, folder))
+
+
+def eye_rgba(planes):
+    """Recombine the two original eye planes for non-GPU outfit attachment."""
+    import numpy as np
+
+    _, width, height, base = planes[5]
+    _, w, h, high = planes[6]
+    if (w, h) != (width, height):
+        raise ValueError("Mismatched eye control texture sizes")
+
+    def layer(data):
+        value = np.frombuffer(data, dtype="uint8").reshape(height, width, 4).astype("float32") / 255
+        color = value[:, :, :3]
+        linear = np.where(color <= .04045, color / 12.92, ((color + .055) / 1.055) ** 2.4)
+        return linear, value[:, :, 3:]
+
+    color, _ = layer(base)
+    shine, opacity = layer(high)
+    color += (shine - color) * opacity
+    srgb = np.where(color <= .0031308, color * 12.92, 1.055 * color.clip(0, 1) ** (1 / 2.4) - .055)
+    rgba = np.frombuffer(base, dtype="uint8").copy().reshape(height, width, 4)
+    rgba[:, :, :3] = np.rint(srgb.clip(0, 1) * 255).astype("uint8")
+    return width, height, rgba.tobytes()
+
+
+@lru_cache(maxsize=32)
+def eye_image(head_files):
+    import UnityPy
+    import scsp_materials
+    from PIL import Image
+    import io
+
+    env = UnityPy.load(*(read_asset(a, path) for a, path in head_files))
+    for obj in env.objects:
+        if obj.type.name != "Material":
+            continue
+        props = obj.read().m_SavedProperties
+        slots = {k: v.m_Texture for k, v in props.m_TexEnvs if v.m_Texture.path_id}
+        if "_IrisTex" not in slots:
+            continue
+        planes = scsp_materials.eye_planes(slots, props)
+        if planes:
+            width, height, rgba = eye_rgba(planes)
+            image = Image.frombytes("RGBA", (width, height), rgba).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+            buf = io.BytesIO()
+            image.save(buf, format="PNG")
+            return buf.getvalue()
+    raise ValueError("Missing matching eye material")
+
+
+def export_aligned(job, out):
+    """Apply the local renderer's basis and retain real, unweighted arm parents."""
+    import UnityPy
+    import source_job
+    import numpy as np
+    from actors_rig import anchors, local_to_rig, renderer_matrix
+    from scsp_materials import renderer_name
+
+    env = UnityPy.load(*(p.read_bytes() for p in sorted((job / "source").iterdir())))
+    reference = anchors(env)
+    if not reference:
+        raise ValueError("Cannot locate the original body reference")
+    local = {}
+    for obj in env.objects:
+        if obj.type.name != "SkinnedMeshRenderer":
+            continue
+        skin = obj.read()
+        raw = skin.m_Mesh.read().m_Name.split("(")[0]
+        if not skin.m_Materials or not raw:
+            continue
+        names = {b.read().m_GameObject.read().m_Name for b in skin.m_Bones if b.path_id}
+        if names & reference.keys() or not any(n.lower().startswith("acce") for n in names):
+            continue
+        matrix = renderer_matrix(skin)
+        if matrix is not None:
+            label = renderer_name(raw, [m.read() for m in skin.m_Materials])
+            local[(label, frozenset(names))] = matrix
+    adjustments = []
+
+    class RigWriter(source_job.Writer):
+        def part(self, name, part, base, textures, shapes):
+            names = {n for n, _, _ in part["b"]}
+            parents = {parent for _, parent, _ in part["b"]}
+            matrix = local_to_rig(part["b"], reference, part["i"], part["w"])
+            if matrix is None:
+                matrix = local.get((name, frozenset(names)))
+            if matrix is not None:
+                if np.linalg.det(matrix[:3, :3]) < 0:
+                    part["f"] = [np.asarray(tri).reshape(-1, 3)[:, ::-1] for tri in part["f"]]
+                base = base @ matrix
+                shapes = {k: delta @ matrix[:3, :3].T for k, delta in shapes.items()}
+                adjustments.append(name)
+            # Preserve the same parent transform even when an outfit uses
+            # only twist weights. The recovered cluster has no vertex weights.
+            for k in ("LeftArm", "RightArm"):
+                if k in parents and k not in names and k + "1_rot" in names and k in reference:
+                    part["b"].append((k, reference[k][1], np.asarray(reference[k][2]) @ base))
+            # Dormant clusters sometimes carry an exporter-local origin. The
+            # target binder can see them even if their vertex weight is zero.
+            mass = np.bincount(np.asarray(part["i"]).ravel().astype(int),
+                               weights=np.asarray(part["w"]).ravel(), minlength=len(part["b"]))
+            for i, (k, parent, _) in enumerate(part["b"]):
+                if mass[i] == 0 and k in reference:
+                    part["b"][i] = (k, parent, np.asarray(reference[k][2]) @ base)
+            # Per-prefab decorative bones may share a name with a sleeve.
+            # Keep their weights, local parent chain and original bind matrices.
+            if any(t.lower().startswith("acce_") for t in textures):
+                remap = {k: "acce_local_" + k for k in names
+                         if re.match(r"^(?:Ribbon|Bow|Hat)\w*_[LRC]_", k)}
+                if remap:
+                    part["b"] = [(remap.get(k, k), remap.get(parent, parent), bind)
+                                 for k, parent, bind in part["b"]]
+            return super().part(name, part, base, textures, shapes)
+
+    draft = out / "aligned.fbx"
+    with draft.open("x", encoding="utf8") as handle:
+        writer = RigWriter(handle)
+        source_job.unity_parts(job, writer, out, "SCSP")
+        writer.finish()
+    if load(out / "source-report.json") != json.loads(json.dumps(writer.stats)):
+        raise ValueError("Unexpected geometry change while aligning the rest pose")
+    os.replace(draft, out / "SCSP.fbx")
+    return adjustments
+
+
+def export_model(desktop, job, out, filename, align):
+    import gc
+    import source_job
+    import traceback
+    failure = None
+    try:
+        if align:
+            import UnityPy
+            from actors_rig import repair_unused
+            env = UnityPy.Environment()
+            for p in (job / "source").iterdir():
+                env.load_file(p.read_bytes(), name=p.name)
+            repair_unused(env, job / "source")
+            del env
+        source_job.convert(job, out, "SCSP")
+        if align:
+            changes = export_aligned(job, out)
+        else:
+            changes = []
+        try:
+            result = card_check(desktop, job, out / filename)
+        except RuntimeError as exc:
+            if align or not any(x in str(exc) for x in ("Unknown skeleton profile", "Invalid vertical bind order")):
+                raise
+            changes = export_aligned(job, out)
+            result = card_check(desktop, job, out / filename)
+            result["restoredArmParents"] = True
+        result["alignedParts"] = changes
+        return result
+    except Exception as exc:
+        # Clear UnityPy references before TemporaryDirectory removes the job.
+        # Without this Windows may mask the original error as sharing error 32.
+        failure = f"{type(exc).__name__} {exc}"
+        traceback.clear_frames(exc.__traceback__)
+    finally:
+        gc.collect()
+    raise ValueError(failure)
+
+
+def card_check(desktop, folder, model):
+    converter = desktop / "GakuActors.Convert.exe"
+    lib = folder / "Check"
+    lib.mkdir(exist_ok=True)
+    shutil.copyfile(desktop / "ExternalReference.json", folder / "ExternalReference.json")
+    entry = one(converter, lib, model)
+    if not re.fullmatch(r"rig_[a-zA-Z0-9_-]{1,60}", entry["id"]):
+        raise ValueError("Unexpected model ID")
+    atomic_json(lib / (entry["id"] + ".json"), entry)
+    info = inspect(desktop, lib).get(entry["id"], {})
+    if not info.get("mask", 0) & BODY:
+        raise ValueError("Independent outfit test rejected body bindings")
+    return dict(face=bool(info.get("canFace")), hair=bool(info.get("canHair")), body=True,
+                slots=info["mask"] & 15)
+
+
+def initialize(desktop):
+    sys.path.insert(0, str(check_tools(desktop)))
+    import source_job
+    if not Path(source_job.__file__).resolve().is_relative_to(desktop):
+        raise ValueError("Unexpected source module")
+
+
+def build(desktop, row, materials, attach):
+    root = contained(desktop, "ExternalModels")
+    path = contained(root, "wardrobe_" + row["key"] + ("" if attach else "_base"))
+    model = path / "SCSP.fbx"
+    extra = row["extras"] if attach else []
+    if not path.exists():
+        if shutil.disk_usage(root).free < 2 * 1024**3:
+            raise OSError("Less than 2 GiB free")
+        with tempfile.TemporaryDirectory(dir=root, prefix="ward-") as temp:
+            job = Path(temp)
+            (job / "source").mkdir()
+            (job / "media").mkdir()
+            head = row["modules"][0]
+            (job / "media" / "eye_composite.png").write_bytes(eye_image(tuple(materials[head])))
+            for key in row["modules"] + extra:
+                stage(job / "source", materials[key])
+            out = job / "converted"
+            result = export_model(desktop, job, out, model.name, row.get("align", False))
+            result.update(key=row["key"], module=row["module"], accessories=extra,
+                          sha256=digest(out / model.name))
+            atomic_json(out / "wardrobe-info.json", result)
+            # Release UnityPy's cyclic PPtr graphs before Windows cleans up
+            # the temporary bundle directory, including after a retry.
+            import gc
+            gc.collect()
+            os.rename(out, path)
+    info = load(path / "wardrobe-info.json")
+    if info["key"] != row["key"] or info["sha256"] != digest(model) or not info["body"]:
+        raise ValueError("Existing wardrobe model has changed")
+    details = register(desktop / "GakuActors.Convert.exe", desktop / "External", model,
+                       row["performer"], row["costume"])
+    details.update(body=True, face=info["face"], hair=info["hair"], accessories=info["accessories"],
+                   slots=info.get("slots", 0))
+    if not info.get("card") or not info.get("fileStamp"):
+        info["card"] = details
+        info["fileStamp"] = [model.stat().st_size, model.stat().st_mtime_ns]
+        atomic_json(path / "wardrobe-info.json", info)
+    return details
+
+
+def convert_one(desktop, row, materials):
+    try:
+        return build(desktop, row, materials, True)
+    except Exception as exc:
+        if not row["extras"] or isinstance(exc, OSError):
+            raise
+        result = build(desktop, row, materials, False)
+        result["accessoryError"] = str(exc)[:250]
+        return result
+
+
+def refresh(desktop, rows, quick=False):
+    # Previous conversions did not record their verified accessory masks.
+    cache = desktop.parent / "ScspIndex" / "card-slots.json"
+    slots = load(cache) if cache.is_file() else {}
+    for row in rows:
+        if row["status"] != "available":
+            continue
+        for suffix in ["", "_base"]:
+            # Full checks also retry optional pieces that previously failed
+            # to convert. Fast refresh can reuse an existing partial outfit.
+            if suffix and not quick and row["extras"]:
+                continue
+            path = desktop / "ExternalModels" / ("wardrobe_" + row["key"] + suffix)
+            if not (path / "wardrobe-info.json").is_file():
+                continue
+            stamp = load(path / "wardrobe-info.json")
+            model = path / "SCSP.fbx"
+            card = stamp.get("card", {})
+            if not model.is_file() or not card.get("body") or not re.fullmatch(r"rig_[a-zA-Z0-9_-]+", card.get("id", "")):
+                continue
+            filename = desktop / "External" / (card["id"] + ".json")
+            if not filename.is_file():
+                continue
+            info = load(filename)
+            if (Path(info["source"]).resolve() != model or
+                    not all(Path(info[attr]).is_file() for attr in ("portrait", "full"))):
+                continue
+            fingerprint = [model.stat().st_size, model.stat().st_mtime_ns]
+            if not quick or stamp.get("fileStamp") != fingerprint:
+                if stamp["sha256"] != digest(model):
+                    row.update(status="error", error="Converted model changed. Original retained.")
+                    break
+                if stamp.get("fileStamp") != fingerprint:
+                    stamp["fileStamp"] = fingerprint
+                    atomic_json(path / "wardrobe-info.json", stamp)
+            if suffix:
+                row["omitted"] = sorted(set(row["omitted"] + row["extras"]))
+            if "slots" not in card and card["id"] in slots:
+                card["slots"] = int(slots[card["id"]]) & 15
+            row.update(status="ready", card=card)
+            break
+
+
+def regressed(before, after):
+    """Do not demote a complete look to default hair or torn accessory sets."""
+    if after.get("status") == "incompatible":
+        return False
+    if after.get("status") != "ready":
+        return True
+    if set(after.get("omitted", ())) - set(before.get("omitted", ())):
+        return True
+    if not after.get("unlisted") or after.get("key") == before.get("key"):
+        return False
+    # During download an entire unlisted prefab may disappear. Here there
+    # is no catalog entry left for plan() to put into the omitted list.
+    if not before.get("modelOnly") and after.get("modelOnly"):
+        return True
+    if before.get("character") == after.get("character"):
+        hair = before.get("modules", [None, ""])[1]
+        if re.search(r"_4[0-9]{4}$", hair) and not re.search(r"_4[0-9]{4}$", after["modules"][1]):
+            return True
+        if set(before.get("extras", ())) - set(after.get("extras", ())):
+            return True
+    return False
+
+
+def preserved_outfits(desktop, rows):
+    """Keep an already verified build visible during a partial client update."""
+    index = desktop / "local-wardrobe.json"
+    if not index.is_file():
+        return {}
+    known = {r["module"]: r for r in rows}
+    previous = {}
+    for item in load(index).get("outfits", []):
+        key, module = item.get("key", ""), item.get("module", "")
+        if not re.fullmatch("[0-9a-f]{16}", key) or not re.fullmatch("m_dress_[a-z0-9_]{1,72}", module):
+            continue
+        current = known.get(module, {})
+        if item.get("status") != "ready" or not regressed(item, current):
+            continue
+        candidate = dict(item, status="available")
+        candidate.pop("card", None)
+        refresh(desktop, [candidate], True)
+        if candidate["status"] == "ready" and candidate["card"]["id"] == item["card"]["id"]:
+            previous[module] = dict(candidate, retained=True)
+    return previous
+
+
+def report(desktop, rows, previous=None):
+    if previous:
+        seen = {r["module"] for r in rows}
+        rows = [(dict(previous[r["module"]], pending="incomplete" if r["status"] == "ready" else r["status"])
+                 if r["module"] in previous and regressed(previous[r["module"]], r)
+                 else r) for r in rows]
+        rows.extend(dict(r, pending="missing") for k, r in previous.items() if k not in seen)
+    ready = [r for r in rows if r["status"] == "ready"]
+    summary = dict(models=len(rows), presets=sum(len(x["aliases"]) for x in rows),
+                   ready=len(ready), covered=sum(len(x["aliases"]) for x in ready),
+                   retained=sum(bool(x.get("retained")) for x in ready),
+                   incompatible=sum(x["status"] == "incompatible" for x in rows),
+                   missing=sum(x["status"] == "missing" for x in rows),
+                   errors=sum(x["status"] == "error" for x in rows))
+    dest = desktop / "local-wardrobe.json"
+    payload = dict(version=FORMAT, **summary, outfits=rows)
+    if not dest.is_file() or load(dest) != payload:
+        atomic_json(dest, payload)
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("desktop", type=Path)
+    parser.add_argument("catalog", type=Path, help="CatalogV1 folder")
+    parser.add_argument("cache", type=Path, nargs="+", help="Local model data roots, in priority order")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--all", action="store_true", help="Convert all available distinct bodies")
+    group.add_argument("--only", nargs="+", help="Exact module names or numeric costume IDs")
+    parser.add_argument("--workers", type=int, default=2, choices=range(1, 13))
+    args = parser.parse_args()
+    desktop = args.desktop.resolve(strict=True)
+    check_tools(desktop)
+    for name in ("External", "ExternalModels"):
+        contained(desktop, name).mkdir(exist_ok=True)
+    return run(desktop, args.catalog.resolve(strict=True), args.cache, args.all, args.only, args.workers)
+
+
+def run(desktop, catalog, caches, convert_all, only, workers, native=None, quick=False, alignment=None,
+        bindings=None):
+    files = inventory([p.resolve(strict=True) for p in caches])
+    names = {}
+    if (desktop / "local-scsp.json").is_file():
+        for card in load(desktop / "local-scsp.json").get("cards", []):
+            filename = desktop / "External" / (card["id"] + ".json")
+            if filename.is_file():
+                key = Path(load(filename)["source"]).stem
+                if re.fullmatch("idol_[0-9]{2,4}", key):
+                    names[int(key.split("_")[1])] = card["name"]
+    plans = list(plan(catalog, files, native, names))
+    if not plans:
+        raise ValueError("Empty clothing catalog")
+    rows = [x[0] for x in plans]
+    def chains(module):
+        return set((bindings or {}).get(module, {}).get("accents", []))
+
+    for row in rows:
+        cloth = chains(row["module"])
+        if cloth and any(cloth.intersection(chains(a)) for a in row["extras"]):
+            row["align"] = True
+            row["key"] = sha256(("rig-5:" + row["key"]).encode()).hexdigest()[:16]
+        elif (alignment or set()).intersection([row["module"]] + row["extras"]):
+            row["align"] = True
+            prefix = "rig-4:" if (alignment or set()).intersection(row["extras"]) else "rig-3:"
+            row["key"] = sha256((prefix + row["key"]).encode()).hexdigest()[:16]
+    refresh(desktop, rows, quick)
+    previous = preserved_outfits(desktop, rows)
+    todo = []
+    wanted = set(only or [])
+    matched = set()
+    for row, materials in plans:
+        keys = {row["module"], *(str(a["id"]) for a in row["aliases"])}
+        matched.update(keys & wanted)
+        if row["status"] == "available" and (convert_all or wanted & keys):
+            todo.append((row, materials))
+    if wanted - matched:
+        raise ValueError(f"Unknown outfits: {sorted(wanted - matched)}")
+    print(report(desktop, rows, previous), "scheduled", len(todo), flush=True)
+    if todo:
+        for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+            os.environ[var] = "1"
+        with ProcessPoolExecutor(max_workers=workers, initializer=initialize, initargs=(desktop,)) as pool:
+            active = {pool.submit(convert_one, desktop, row, data): row for row, data in todo}
+            for number, future in enumerate(as_completed(active), start=1):
+                row = active[future]
+                try:
+                    card = future.result()
+                    if set(row["extras"]) - set(card.get("accessories", [])):
+                        row["omitted"] = sorted(set(row["omitted"] + row["extras"]))
+                    row.update(status="ready", card=card)
+                    print(number, row["module"], card["id"], flush=True)
+                except Exception as exc:
+                    row.update(status="error", error=str(exc)[:500])
+                    print("ERROR", number, row["module"], row["error"], flush=True)
+                if number % 40 == 0:
+                    report(desktop, rows, previous)
+    summary = report(desktop, rows, previous)
+    print(summary, flush=True)
+    failed = any(row["status"] != "ready" and
+                 ({row["module"], *(str(a["id"]) for a in row["aliases"])} & wanted) for row in rows)
+    return 1 if failed or summary["errors"] or summary["retained"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

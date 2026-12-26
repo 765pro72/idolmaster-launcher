@@ -99,28 +99,41 @@ sealed class LiveCastDialog : Form
         grid = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = PagePadding(11), ColumnCount = 2, RowCount = 3 };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 53));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 47));
-        grid.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(51)));
+        grid.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(60)));
         grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         grid.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(82)));
         Controls.Add(grid);
-        var title = Caption("MV 换人", 24, true);
+        var title = Caption("MV 换人", 22, true);
         title.Dock = DockStyle.Fill;
+        title.Margin = Padding.Empty;
+        title.Padding = new Padding(Px(13),0,0,0);
+        title.Paint += delegate(object sender,PaintEventArgs e) {
+            using(var brush = new SolidBrush(UI.Accent))
+                e.Graphics.FillRectangle(brush,0,(title.Height-Px(29))/2,Px(4),Px(29));
+        };
         grid.Controls.Add(title, 0, 0);
-        grid.SetColumnSpan(title, 2);
+        var wardrobe = Button("闪耀色彩衣橱", false, delegate {
+            using (var page = new ScspWardrobeDialog(root, this.density, true, selectedTarget))
+                page.ShowDialog(TopLevelControl ?? this);
+        });
+        wardrobe.Width = Px(162);
+        wardrobe.Margin = Padding.Empty;
+        wardrobe.Anchor = AnchorStyles.Right;
+        grid.Controls.Add(wardrobe, 1, 0);
 
         var choices = new TableLayoutPanel {
-            Dock = DockStyle.Fill, AutoScroll = true, ColumnCount = 1, RowCount = 11, Margin = new Padding(0, 0, Px(18), 0)
+            Dock = DockStyle.Fill, AutoScroll = true, ColumnCount = 1, RowCount = 11, Margin = new Padding(0, 0, Px(24), 0)
         };
-        foreach (int height in new[] { 25, 37, 29, 37, 29, 37, 29, 37, 29, 37 })
+        foreach (int height in new[] { 26, 41, 33, 41, 33, 41, 33, 41, 33, 41 })
             choices.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(height)));
         choices.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         grid.Controls.Add(choices, 0, 1);
 
         slotTrigger = AddPicker(choices, 0, "表演者顺位", Picker.Slot);
-        targetTrigger = AddPicker(choices, 2, "替换哪位偶像", Picker.Target);
-        actorTrigger = AddPicker(choices, 4, "让谁上台", Picker.Actor);
-        costumeTrigger = AddPicker(choices, 6, "上台角色的服装", Picker.Costume);
-        hairTrigger = AddPicker(choices, 8, "上台角色的发型", Picker.Hair);
+        targetTrigger = AddPicker(choices, 2, "原出演者", Picker.Target);
+        actorTrigger = AddPicker(choices, 4, "上台角色", Picker.Actor);
+        costumeTrigger = AddPicker(choices, 6, "演出服装", Picker.Costume);
+        hairTrigger = AddPicker(choices, 8, "发型", Picker.Hair);
 
         actors.DrawMode = DrawMode.OwnerDrawFixed;
         actors.ItemHeight = Px(33);
@@ -162,7 +175,7 @@ sealed class LiveCastDialog : Form
         apply = Button("应用搭配", !canLaunch, delegate { Save(false, false); });
         reset = Button("恢复原演出", false, delegate { Save(false, true); });
         back = Button("返回启动器", false, Close);
-        animatedButtons = new RoundBtn[] { slotTrigger, targetTrigger, actorTrigger, costumeTrigger, hairTrigger, apply, launch, reset, back };
+        animatedButtons = new RoundBtn[] { slotTrigger, targetTrigger, actorTrigger, costumeTrigger, hairTrigger, apply, launch, reset, back, wardrobe };
         footer.Controls.Add(back, 0, 1);
         actions.Controls.AddRange(new Control[] { launch, apply, reset });
         footer.Controls.Add(actions, 1, 1);
@@ -922,13 +935,17 @@ sealed class LiveCastDialog : Form
             }
 
             DrawText(g, "登台安排", new Rectangle(inset, page.Px(13), Width - 2 * inset, page.Px(31)), 13, true, UI.Text);
-            if (page.IsApplied)
-                DrawText(g, "已应用", new Rectangle(Width / 2, page.Px(13), Width / 2 - inset, page.Px(31)), 9, true, UI.Ok, true);
+            string state=page.IsApplied ? "已应用" : page.Actor==null ? "原演出" : "待应用";
+            DrawText(g,state,new Rectangle(Width/2,page.Px(13),Width/2-inset,page.Px(31)),9,true,
+                page.IsApplied ? UI.Ok : page.Actor==null ? UI.Dim : UI.Accent,true);
 
             int arrowWidth = page.Px(38);
             int column = (Width - 2 * inset - arrowWidth) / 2;
             if (column < page.Px(40) || Height < page.Px(152)) return;
-            int y = Math.Max(page.Px(51), (Height - page.Px(120)) / 2);
+            bool full=Height>=page.Px(310);
+            int y=full ? Math.Min(page.Px(186),Height-page.Px(192)) :
+                Math.Max(page.Px(51),(Height-page.Px(120))/2);
+            if(full) DrawTicket(g,inset,y);
             var left = new Rectangle(inset, y, column, page.Px(63));
             var right = new Rectangle(left.Right + arrowWidth, y, column, left.Height);
             if (page.animate && !page.renderingSnapshot)
@@ -946,7 +963,7 @@ sealed class LiveCastDialog : Form
                 g.DrawLine(ink, tip - barb, centerY - barb, tip, centerY);
                 g.DrawLine(ink, tip - barb, centerY + barb, tip, centerY);
             }
-            DrawRole(g, right, "换为", page.Actor == null ? "请选择角色" : page.Actor.name, true);
+            DrawRole(g, right, "上台角色", page.Actor == null ? "未选择" : page.Actor.name, true);
 
             string detail = page.Target != null
                 ? "「" + page.Target.name + "」出演时应用，自动匹配顺位。"
@@ -955,15 +972,57 @@ sealed class LiveCastDialog : Form
             {
                 int width = Width - 2 * inset;
                 DrawText(g, detail, new Rectangle(inset, y + page.Px(71), width, page.Px(22)), 9, false, UI.Dim);
-                if (page.Actor != null)
-                {
-                    DrawText(g, "上台服装 · " + page.costumeTrigger.Text, new Rectangle(inset, y + page.Px(92), width, page.Px(22)), 9, false, UI.Dim);
-                    if (Height >= y + page.Px(136))
-                        DrawText(g, "上台发型 · " + page.hairTrigger.Text, new Rectangle(inset, y + page.Px(113), width, page.Px(22)), 9, false, UI.Dim);
+                int lineY=y+page.Px(103);
+                if (Height>=y+page.Px(171)) {
+                    using(var pen=new Pen(UI.Border,Math.Max(1,page.density))) {
+                        pen.DashStyle=DashStyle.Dash;
+                        g.DrawLine(pen,inset,lineY,Width-inset,lineY);
+                    }
+                    for(int i=0;i<2;i++) {
+                        int top=lineY+page.Px(10+i*27);
+                        DrawText(g,i==0 ? "服装" : "发型",new Rectangle(inset,top,page.Px(47),page.Px(22)),9,false,UI.Dim);
+                        string value=page.Actor==null ? "沿用原演出" : i==0 ? page.costumeTrigger.Text : page.hairTrigger.Text;
+                        DrawText(g,value,new Rectangle(inset+page.Px(49),top,width-page.Px(49),page.Px(22)),10,false,UI.Text,true);
+                    }
+                } else if(page.Actor!=null && Height>=y+page.Px(140)) {
+                    DrawText(g,page.costumeTrigger.Text+"  /  "+page.hairTrigger.Text,
+                        new Rectangle(inset,lineY,width,page.Px(22)),9,false,UI.Text);
                 }
             }
         }
 
+        void DrawTicket(Graphics g, int inset, int bottom) {
+            int start=page.Px(48), available=bottom-start;
+            if(available<page.Px(60))return;
+            int center=start+available/2-page.Px(3);
+            float size=Math.Min(page.Px(79),available*.73f);
+            var state=g.Save();
+            g.TranslateTransform(inset+pointer.X*page.Px(3),center+pointer.Y*page.Px(2));
+            using(var font=new Font(UI.UprightLatin,size,FontStyle.Bold,GraphicsUnit.Pixel))
+            using(var ink=new SolidBrush(UI.Text))
+            using(var format=new StringFormat(StringFormat.GenericTypographic) { LineAlignment=StringAlignment.Center }) {
+                int index=page.selectedSlot;
+                string slot=index.ToString("00");
+                g.DrawString(slot,font,ink,new PointF(0,0),format);
+                float edge=g.MeasureString(slot,font,2000,format).Width;
+                g.TranslateTransform(edge+page.Px(16),0);
+                using(var accent=new Pen(UI.Accent,page.Px(5)))
+                    g.DrawLine(accent,0,-size*.14f,size*.73f,-size*.322f);
+                using(var tag=new Font(UI.UprightLatin,page.Px(12),FontStyle.Bold,GraphicsUnit.Pixel))
+                    g.DrawString("STAGE",tag,ink,new PointF(0,size*.18f),format);
+            }
+            g.Restore(state);
+            if(Width>=page.Px(325)) {
+                var pattern=new int[]{1,2,1,4,2,1,3,1,1,2,4,2,1,1,3,2,1,4,1,1};
+                int right=Width-inset-page.Px(3),h=page.Px(29);
+                using(var ink=new SolidBrush(UI.Blend(UI.Text,SurfaceFill,.28f)))
+                    foreach(int band in pattern) {
+                        right-=page.Px(band);
+                        g.FillRectangle(ink,right,center-h/2,page.Px(band),h);
+                        right-=page.Px(2);
+                    }
+            }
+        }
         void DrawRole(Graphics g, Rectangle bounds, string label, string actor, bool incoming)
         {
             using (GraphicsPath card = UI.Round(bounds, page.Px(11)))

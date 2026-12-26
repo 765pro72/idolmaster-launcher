@@ -20,14 +20,18 @@ internal sealed class HomeLayout {
     internal RectangleF PathBox{get{return new RectangleF(48,Y(346),LeftWidth,H(42));}}
     internal RectangleF Play{get{return new RectangleF(48,Y(406),LeftWidth,H(62));}}
     internal RectangleF Tools{get{return new RectangleF(48,Y(526),LeftWidth,H(40));}}
-    internal RectangleF Log{get{return new RectangleF(60,Divider+75,Width-120,Math.Max(30,Height-Divider-91));}}
-    internal RectangleF CopyLog{get{return new RectangleF(Width-122,Divider+43,32,28);}}
-    internal RectangleF ClearLog{get{return new RectangleF(Width-84,Divider+43,32,28);}}
+    internal RectangleF Log{get{return new RectangleF(61,Divider+60,Width-122,Math.Max(30,Height-Divider-88));}}
+    internal RectangleF CopyLog{get{return new RectangleF(Width-122,Divider+12,32,28);}}
+    internal RectangleF ClearLog{get{return new RectangleF(Width-84,Divider+12,32,28);}}
     internal void Paint(Graphics g){
         using(Pen line=new Pen(UI.Border,1))g.DrawLine(line,48,Divider,Width-48,Divider);
         if(!UI.IsWabi)using(Brush accent=new SolidBrush(UI.Accent))g.FillRectangle(accent,31,Y(206),5,H(121));
         using(GraphicsPath shape=UI.Round(PathBox,UI.Corner))using(Brush fill=new SolidBrush(UI.Card))g.FillPath(fill,shape);
-        RectangleF logBox=Log;logBox.Inflate(12,7);
+        using(Pen p=new Pen(UI.Border,1)){
+            g.DrawLine(p,PathBox.Right-158,PathBox.Y+9,PathBox.Right-158,PathBox.Bottom-9);
+            if(!UI.IsMillion)g.DrawLine(p,133,Divider+19,133,Divider+35);
+        }
+        RectangleF logBox=Log;logBox.Inflate(13,10);
         using(GraphicsPath shape=UI.Round(logBox,UI.Corner))using(Brush fill=new SolidBrush(UI.Blend(UI.Bg,UI.Card,.62f)))g.FillPath(fill,shape);
     }
 }

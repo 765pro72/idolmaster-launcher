@@ -93,6 +93,8 @@ internal sealed class MillionPage : ResourcePage {
         BackColor=UI.Bg;if(Hero!=null){Hero.BackColor=UI.Bg;Hero.Rebuild();}
         foreach(RoundBtn b in actions){b.BackColor=UI.Bg;b.ForeColor=UI.Text;b.Fill=UI.Card;b.FillHover=UI.GhostH;b.HasStroke=false;b.Radius=UI.Corner;}
         if(launch!=null){launch.Fill=UI.Accent;launch.FillHover=UI.AccentH;launch.ForeColor=UI.IsDark?UI.Bg:UI.C("FFF9ED");}
+        if(find!=null) find.BackColor=UI.Card;
+        if(choose!=null) choose.BackColor=UI.Card;
         if(path!=null){path.BackColor=UI.Card;log.BackColor=UI.Blend(UI.Bg,UI.Card,.62f);path.ForeColor=UI.Text;log.ForeColor=UI.Dim;}LayoutPage();Changed();
     }
     internal override void UpdateDpi(int value){dpi=value;LayoutPage();}
@@ -100,11 +102,12 @@ internal sealed class MillionPage : ResourcePage {
     void LayoutPage(){
         if(Width<1||Height<1||launch==null)return;float d=dpi/96f;density=d*Math.Min(1,Math.Min(Width/(960*d),Height/(680*d)));logicalWidth=Math.Min(1400,Width/density);logicalHeight=Height/density;offset=(Width/density-logicalWidth)/2;
         HomeLayout home=new HomeLayout(logicalWidth,logicalHeight);textWidth=home.LeftWidth;heading=F(UI.TitleFace,44*home.Compression,true,false);small=F(UI.BodyFace,11,false,false);latin=F(UI.LatinFace,11,true,false);buttonFont=F(UI.BodyFace,12.666f,false,true);
-        RectangleF art=home.Ticket;Put(Hero,art.X,art.Y,art.Width,art.Height);RectangleF p=home.PathBox;Put(path,60,p.Y+12,textWidth-208,home.H(22));path.Font=F(UI.BodyFace,12,false,true);Put(find,p.Right-188,p.Y,92,p.Height);Put(choose,p.Right-88,p.Y,88,p.Height);
+        RectangleF art=home.Ticket;Put(Hero,art.X,art.Y,art.Width,art.Height);RectangleF p=home.PathBox;Put(path,60,p.Y+(p.Height-18)/2,textWidth-183,home.H(22));path.Font=F(UI.BodyFace,12.666f,false,true);
+        Put(find,p.Right-155,p.Y+2,87,p.Height-4);Put(choose,p.Right-66,p.Y+2,64,p.Height-4);
         RectangleF play=home.Play;Put(launch,play.X,play.Y,play.Width-124,play.Height);Put(stop,play.Right-112,play.Y,112,play.Height);launch.Font=F(UI.BodyFace,22.666f*home.Compression,true,true);
         float moreWidth=92,gap=12,updateWidth=textWidth-moreWidth-gap;
         Put(update,48,home.Tools.Y,updateWidth,home.Tools.Height);Put(more,48+updateWidth+gap,home.Tools.Y,moreWidth,home.Tools.Height);
-        logTop=home.Divider+55;RectangleF l=home.Log;Put(log,l.X,l.Y,l.Width,l.Height);log.Font=F(UI.BodyFace,11.333f,false,true);RectangleF cp=home.CopyLog,cl=home.ClearLog;Put(copy,cp.X,cp.Y,cp.Width,cp.Height);Put(clear,cl.X,cl.Y,cl.Width,cl.Height);if(launchDialog!=null)LayoutLaunchPanel();PruneFonts();Changed();
+        logTop=home.Divider+23;RectangleF l=home.Log;Put(log,l.X,l.Y,l.Width,l.Height);log.Font=F(UI.BodyFace,11.333f,false,true);RectangleF cp=home.CopyLog,cl=home.ClearLog;Put(copy,cp.X,cp.Y,cp.Width,cp.Height);Put(clear,cl.X,cl.Y,cl.Width,cl.Height);if(launchDialog!=null)LayoutLaunchPanel();PruneFonts();Changed();
     }
     void PruneFonts(){for(int i=fonts.Count-1;i>=0;i--){Font f=fonts[i];bool used=ReferenceEquals(f,heading)||ReferenceEquals(f,small)||ReferenceEquals(f,latin)||ReferenceEquals(f,buttonFont)||ReferenceEquals(f,path.Font)||ReferenceEquals(f,log.Font);foreach(RoundBtn b in actions)used|=ReferenceEquals(f,b.Font);if(!used){fonts.RemoveAt(i);f.Dispose();}}}
     internal override void Advance(double dt){if(launchDialog!=null){Hero.Advance();launchDialog.Advance(dt);if(launchEntrance.IsRunning&&launchEntrance.Elapsed.TotalSeconds<.26)LayoutLaunchPanel();}else{Hero.Advance();foreach(RoundBtn b in actions)b.Advance(dt);}}
@@ -114,7 +117,7 @@ internal sealed class MillionPage : ResourcePage {
         Graphics g=e.Graphics;g.Clear(UI.Bg);if(heading==null||launchDialog!=null)return;g.SmoothingMode=SmoothingMode.AntiAlias;g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;g.TranslateTransform(offset*density,0);g.ScaleTransform(density,density);
         HomeLayout home=new HomeLayout(logicalWidth,logicalHeight);home.Paint(g);
         TextAt(g,"765 THEATER / MILLION LIVE!",latin,UI.Accent,new RectangleF(48,174,textWidth,22));TextAt(g,"每一份心动，\n都有舞台。",heading,UI.Text,new RectangleF(45,home.Y(206)-3,textWidth+4,home.H(138)));
-        TextAt(g,status,small,UI.Dim,new RectangleF(48,home.Y(486),textWidth,26));TextAt(g,"操作记录",small,UI.Dim,new RectangleF(48,logTop-8,100,22));
+        TextAt(g,status,small,UI.Dim,new RectangleF(48,home.Y(486),textWidth,26));TextAt(g,"操作记录",F(UI.BodyFace,14,true,false),UI.Dim,new RectangleF(48,logTop-8,86,25));
     }
     internal override List<string> CheckLayout(){List<string> errors=new List<string>();foreach(Control c in Controls){if(!c.Visible)continue;if(!ClientRectangle.Contains(c.Bounds))errors.Add("outside "+c.Text);if(c is RoundBtn){Size measured=TextRenderer.MeasureText(c.Text,c.Font,Size.Empty,TextFormatFlags.NoPadding);int extra=c==launch?(int)(60*density):8;if(measured.Width+extra>c.Width)errors.Add("text "+c.Text);}}if(launchDialog!=null){if(!Hero.Visible||launchDialog.Bounds.IntersectsWith(Hero.Bounds))errors.Add("launch panel hides right artwork");errors.AddRange(launchDialog.CheckLayout());}else if(log.Top<Hero.Bottom)errors.Add("log overlaps ticket");return errors;}
     protected override void Dispose(bool disposing){if(disposing&&!disposed){disposed=true;if(owner!=null)owner.FormClosing-=OwnerClosing;if(toolsMenu!=null){toolsMenu.Dispose();toolsMenu=null;}SurfaceChanged=null;}base.Dispose(disposing);if(disposing){foreach(Font f in fonts)f.Dispose();fonts.Clear();}}

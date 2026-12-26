@@ -15,3 +15,11 @@ mitm/live-cast-selection.txt*
 *-key.pem
 launch-args.json
 game_path.txt
+
+# Local data and player checkpoints
+mitm/produce_catalog.json
+mitm/produce-state*.json*
+mitm/produce-state-history/
+mitm/produce-last-request.json
+GakuActors/
+GakuLoader/

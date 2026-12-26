@@ -28,9 +28,9 @@ static class UI {
     }
     public static void Theme(bool dark,bool bauhaus,bool wabi=false,bool million=false){
         IsDark=dark;IsWabi=wabi;IsMillion=million;IsBauhaus=bauhaus&&!dark&&!wabi&&!million;
-        Bg=C(dark?"181716":"EFEADB");Card=C(dark?"282622":"EBE7DB");
-        Border=C(dark?"57513F":"D5D0C1");Text=C(dark?"F6E8C9":"1E2726");
-        Dim=C(dark?"B8AA8C":"667068");Accent=C(dark?"C7A963":"DE3923");
+        Bg=C(dark?"181716":"F8F6EE");Card=C(dark?"292724":"EFEDE4");
+        Border=C(dark?"554F42":"DCD9CD");Text=C(dark?"F6E8C9":"1E2726");
+        Dim=C(dark?"C4B9A0":"626B65");Accent=C(dark?"CFAF69":"D73B25");
         AccentH=dark?Blend(Accent,Color.Black,.18f):C("BF2A19");
         GhostH=dark?Blend(Card,Text,.09f):C("DCD7C9");
         Ok=C(dark?"9AD8B1":"237651");Bad=C(dark?"FFA38B":"B1301E");DotOff=C(dark?"B8AA8C":"8F9788");
@@ -673,8 +673,9 @@ class StagePass:Control {
         for(int face=0;face<2;face++){
             List<Layer> list=face==0?front:back;bool reverse=face==1;
             GraphicsPath shadow=Outline();using(Matrix m=new Matrix()){m.Translate(7,10);shadow.Transform(m);}Shape(list,shadow,Color.FromArgb(UI.IsDark?65:22,0,0,0));
-            Color paper=reverse?ink:UI.IsDark?UI.Accent:cream;
-            Color type=reverse?cream:ink;
+            bool concert=ResourceKind==0&&!UI.IsDark&&!UI.IsBauhaus;
+            Color paper=reverse?ink:UI.IsDark?UI.Accent:concert?UI.C("E4472D"):cream;
+            Color type=reverse||concert?cream:ink;
             Shape(list,Outline(),paper);
             TextPath(list,ResourceKind==7?"CINDERELLA GIRLS":ResourceKind>=8&&ResourceKind<=11?"346 PRODUCTION":ResourceKind==5?"SONG FOR PRISM":GameShiny?"SHINY COLORS":ResourceKind>0?"STAGE / CONNECTIONS":"GAKUEN IDOLM@STER",-109,-134,TicketHeaderSize,true,type,true,218);
             Rect(list,new RectangleF(-109,-105,36,3),type,0);
@@ -724,9 +725,10 @@ class StagePass:Control {
                     }
                 }
             }else if(!reverse){
-                TextPath(list,"LIVE",-114,-88,TicketPrimarySize,true,type,true,218);TextPath(list,"PASS",-112,-29,TicketSecondarySize,true,type,true,218);
+                float size=concert?58:TicketPrimarySize;
+                TextPath(list,"LIVE",-114,-94,size,true,type,true,218);TextPath(list,"PASS",-113,-30,concert?58:TicketSecondarySize,true,type,true,218);
                 TextPath(list,"下一站，聚光灯下。",-108,60,TicketNoteSize,true,type,false,216);
-                TicketEmblems.Append(false,list,new RectangleF(63,-114,47,47),BrandPalette.TicketInk);
+                TicketEmblems.Append(false,list,new RectangleF(64,-115,45,45),concert?cream:BrandPalette.TicketInk);
             }else{
                 TextPath(list,"01",-114,-100,TicketNumberSize,true,type,true,218);TextPath(list,"STAGE / PASS",-112,20,34,true,type,true,218);
             }
@@ -954,8 +956,8 @@ class StagePass:Control {
             if(grid==null){grid=new GraphicsPath();for(int x=-192;x<200;x+=24)for(int y=-180;y<190;y+=24)grid.AddRectangle(new RectangleF(x,y,1,1));}
             using(Brush dot=new SolidBrush(Color.FromArgb(70,UI.Dim)))g.FillPath(dot,grid);
             GraphicsState bar=g.Save();g.RotateTransform(UI.Axis);
-            using(Brush b=new SolidBrush(UI.Accent))g.FillRectangle(b,-190,-20,(float)(380*intro),40);
-            using(Pen p=new Pen(UI.Border,12))g.DrawArc(p,-146,-146,292,292,-120,(float)(intro*280));g.Restore(bar);
+            using(Brush b=new SolidBrush(ResourceKind==0?UI.Text:UI.Accent))g.FillRectangle(b,-190,-20,(float)(380*intro),40);
+            g.Restore(bar);
             using(Pen p=new Pen(UI.Border,1))g.DrawEllipse(p,-188,-112,376,224);
             double phase=orbit;
             using(Brush b=new SolidBrush(UI.Accent))g.FillEllipse(b,(float)Math.Cos(phase)*188-4,(float)Math.Sin(phase)*112-4,8,8);
@@ -1329,12 +1331,15 @@ sealed class NavigationChrome:Control {
     protected override void OnPaint(PaintEventArgs e){
         Graphics g=e.Graphics;g.Clear(UI.Bg);g.TranslateTransform(Offset*Density,0);g.ScaleTransform(Density,Density);g.SmoothingMode=SmoothingMode.AntiAlias;
         using(Pen line=new Pen(UI.Border,1))g.DrawLine(line,48,82,LogicalWidth-48,82);
+        float tab=LogicalWidth/2+(Game==GameExperience.Million?68:-68);
+        using(Pen underline=new Pen(UI.Accent,3))g.DrawLine(underline,tab-46,81,tab+46,81);
         using(GraphicsPath track=UI.Round(new RectangleF(48,99,UI.IsWabi?(LogicalWidth-96)*5/12:Game==GameExperience.Gakumas?669:558,48),UI.Corner+3))using(Brush fill=new SolidBrush(UI.Card))g.FillPath(fill,track);
         using(Font number=new Font(UI.IsWabi?UI.UprightLatin:UI.LatinFace,12,FontStyle.Bold,GraphicsUnit.Pixel))
         using(Font caption=new Font(UI.BodyFace,11,FontStyle.Regular,GraphicsUnit.Pixel))
         using(Brush accent=new SolidBrush(UI.Accent))using(Brush dim=new SolidBrush(UI.Dim)){
             int page=PageKind>=30?PageKind-30:PageKind>=20?PageKind-20:PageKind>=10?PageKind-10:PageKind;bool home=PageKind<0||page==4||page==6||page==7;
-            float numberX=UI.IsWabi?48+(LogicalWidth-96)*10/12:LogicalWidth-155;
+            if (home && Game==GameExperience.Gakumas) return;
+            float numberX=UI.IsWabi?48+(LogicalWidth-96)*10/12:LogicalWidth-185;
             g.DrawString(home?"STAGE / "+(Game==3?"04":Game==2?"03":Game==1?"02":"01"):(page==2?1:page==1?2:page==0?3:4).ToString("00")+" / 04",number,accent,numberX,105);
             g.DrawString(UI.IsMillion?"765 THEATER / PREVIEW":UI.IsWabi?"2026 / 346 PRODUCTION":home?"你的下一场演出":Game==2?"探索灰姑娘的世界":Shiny?"探索闪耀的世界":"探索学马仕的世界",caption,dim,numberX,127);
         }
@@ -1490,6 +1495,7 @@ class MainForm:Form {
     const string YAHA="Cysharp.Net.Http.YetAnotherHttpHandler.Native";
     Dot dotSrv,dotGame;Label lblSrv,lblGame,lblSave;
     RoundBtn btnPlay,btnUpdate,navHome,navCast,wiki,community,official,fan,more,brightness,homeDirectory,homeFind,copyLog,clearLog;NavigationChrome chrome;
+    RoundBtn wardrobeButton, chooseGakumas, chooseMillion;
     LiveCastDialog liveCastPage;
     readonly ToolTip hints=new ToolTip{InitialDelay=450,ReshowDelay=100,AutoPopDelay=3500};
     TextBox txtOut,homePath;Label actionState,brand,edition,masthead,headline,logTitle;
@@ -1545,6 +1551,8 @@ class MainForm:Form {
         ApplyGameIcon();
         chrome=new NavigationChrome();Controls.Add(chrome);
         brand=new GameLogo();brand.Click+=delegate{CycleGame();};Controls.Add(brand);edition=AddText("STAGE / 01");
+        chooseGakumas=Action("学园偶像大师",delegate{SelectGame(GameExperience.Gakumas);});
+        chooseMillion=Action("百万现场",delegate{SelectGame(GameExperience.Million);});
         navHome=Action("主界面",delegate{ShowResource(HomePage);});
         navCast=Action("MV 换人",delegate{
             OpenLiveCast(!stoppingAllServices&&!preparing&&(cur==null||cur.HasExited)&&!GameRunning()&&!IsOfficialMode());
@@ -1563,7 +1571,13 @@ class MainForm:Form {
         btnPlay=Action("开始游戏",delegate{PrepareAndRun("launch","launch_game.ps1",!IsOfficialMode());});btnPlay.DirectionalArrow=true;btnPlay.Magnetic=true;
         dotSrv=new Dot();dotGame=new Dot();Controls.Add(dotSrv);Controls.Add(dotGame);
         lblSrv=AddText("服务未启动");lblGame=AddText("游戏未运行");
-        btnUpdate=Action("检查并更新内容   ↓",delegate{PrepareAndRun("update","grab_master.ps1",false);});
+        btnUpdate=Action("更新内容",delegate{PrepareAndRun("update","grab_master.ps1",false);});
+        hints.SetToolTip(btnUpdate,"检查并更新内容");
+        wardrobeButton=Action("闪耀色彩衣橱",delegate{
+            if(shuttingDown||startupPending||themeReveal!=null||liveCastPage!=null||RenderMode)return;
+            using(var page=new ScspWardrobeDialog(Root,scale,true))page.ShowDialog(this);
+        });
+        hints.SetToolTip(wardrobeButton,"预览闪耀色彩造型，进入拍摄或 LIVE 后直接换人和还原");
         actionState=AddText("准备就绪");logTitle=AddText("操作记录");
         txtOut=new ScrollableLogTextBox();txtOut.AccessibleName="学园偶像大师操作记录";
         txtOut.Text="点击「开始游戏」进入学园。操作记录会显示在这里。";Controls.Add(txtOut);
@@ -1572,7 +1586,7 @@ class MainForm:Form {
         foreach(RoundBtn tool in new[]{copyLog,clearLog}){Controls.Add(tool);buttons.Add(tool);hints.SetToolTip(tool,tool.AccessibleName);}
         lblSave=AddText("");lblSave.TextAlign=ContentAlignment.MiddleRight;
         brightness=Action("◐",delegate{ToggleAppearance();});brightness.AccessibleName="明暗模式";
-        foreach(Control header in new Control[]{brand,edition,navHome,navCast,official,community,wiki,fan,brightness,lblSave})chrome.Controls.Add(header);
+        foreach(Control header in new Control[]{brand,edition,chooseGakumas,chooseMillion,navHome,navCast,official,community,wiki,fan,brightness,lblSave})chrome.Controls.Add(header);
         chrome.BringToFront();
         foreach(Control child in Controls)if(child!=chrome&&child!=stage){child.TextChanged+=delegate{InvalidateHomeBackdrop();};child.ForeColorChanged+=delegate{InvalidateHomeBackdrop();};child.EnabledChanged+=delegate{InvalidateHomeBackdrop();};}
         timer=new System.Windows.Forms.Timer();timer.Interval=2500;timer.Tick+=delegate{if(!startupPending&&themeReveal==null&&resourcePage==null){RefreshState();UpdateHomePath();}};
@@ -1661,6 +1675,11 @@ class MainForm:Form {
     void UpdateChrome(){
         chrome.PageKind=resourcePage==null?-1:resourcePage.Kind;chrome.Shiny=shinyGame;chrome.Game=Game;chrome.BackColor=UI.Bg;
         bool castVisible=Game==GameExperience.Gakumas;
+        foreach(var option in new[]{chooseGakumas,chooseMillion}) {
+            option.BackColor=UI.Bg;option.Fill=UI.Bg;option.FillHover=UI.Card;
+            option.HasStroke=false;option.Radius=UI.Corner;
+            option.ForeColor=(option==chooseGakumas)==castVisible?UI.Text:UI.Dim;
+        }
         navCast.Visible=castVisible;
         RoundBtn[] navigation=castVisible?new[]{navHome,navCast,official,community,wiki,fan}:new[]{navHome,official,community,wiki,fan};
         int selected=PagePosition(resourcePage==null?-1:resourcePage.Kind);if(resourcePage!=null&&(resourcePage.Kind==6||resourcePage.Kind==7))selected=PagePosition(-1);
@@ -1865,8 +1884,13 @@ class MainForm:Form {
         foreach(RoundBtn link in new[]{navHome,wiki,community,official,fan}){link.HasStroke=false;link.Fill=UI.Bg;}navHome.Fill=UI.Card;navHome.ForeColor=UI.Accent;
         btnPlay.Fill=UI.Accent;btnPlay.FillHover=UI.AccentH;btnPlay.ForeColor=UI.IsDark?UI.Bg:Color.FromArgb(255,248,230);btnPlay.HasStroke=false;
         homePath.BackColor=UI.Card;homePath.ForeColor=UI.Dim;
+        foreach(var b in new[]{btnUpdate,wardrobeButton,more}) {
+            b.HasStroke=true; b.Fill=UI.Blend(UI.Bg,UI.Card,.42f); b.Stroke=UI.Border;
+        }
+        homeFind.Fill=homeDirectory.Fill=UI.Card;
+        homeFind.BackColor=homeDirectory.BackColor=UI.Card;
         foreach(Label l in new[]{edition,masthead,lblSave,actionState,logTitle})l.ForeColor=UI.Dim;
-        lblSrv.ForeColor=UI.Bad;dotSrv.DotColor=UI.Bad;lblGame.ForeColor=UI.Dim;dotGame.DotColor=UI.DotOff;
+        lblSrv.ForeColor=UI.Dim;dotSrv.DotColor=UI.DotOff;lblGame.ForeColor=UI.Dim;dotGame.DotColor=UI.DotOff;
         txtOut.BackColor=UI.Blend(UI.Bg,UI.Card,.62f);txtOut.ForeColor=UI.Dim;headline.Text=UI.IsDark?"让这一刻，\n成为序章。":UI.IsBauhaus?"让热爱，\n有形可见。":"让下一场，\n立即开演。";
         if(liveCastPage!=null)liveCastPage.ApplyTheme();
         UpdateSwitchHint();UpdateChrome();Invalidate(true);
@@ -1877,7 +1901,9 @@ class MainForm:Form {
             float d=displayDpi/96f;scale=d*Math.Min(1,Math.Min(ClientSize.Width/(960f*d),ClientSize.Height/(680f*d)));
             lw=Math.Min(1400,ClientSize.Width/scale);lh=ClientSize.Height/scale;ox=(ClientSize.Width/scale-lw)/2;
             HomeLayout home=new HomeLayout(lw,lh);mainX=48;right=lw-48;divider=home.Divider;float w=right-mainX;
-            Put(brand,48,3,220,58,25,true);Put(edition,51,64,200,16,8,true);
+            Put(brand,48,3,220,58,25,true);Put(edition,51,63,210,16,8,true);
+            Put(chooseGakumas,lw/2-132,20,128,42,11,Game==GameExperience.Gakumas);
+            Put(chooseMillion,lw/2+4,20,128,42,11,Game==GameExperience.Million);
             if(UI.IsWabi){float col=w/12;Put(navHome,48,103,col,40,10.5f,false);Put(official,48+col,103,col,40,10.5f,false);Put(community,48+2*col,103,col,40,10.5f,false);Put(wiki,48+3*col,103,col,40,10.5f,false);Put(fan,48+4*col,103,col,40,10.5f,false);}
             else{
                 bool cast=Game==GameExperience.Gakumas;int x=cast?111:0;
@@ -1887,14 +1913,20 @@ class MainForm:Form {
             }
             Put(brightness,right-38,20,38,42,13,false);
             chrome.Density=scale;chrome.Offset=ox;chrome.LogicalWidth=lw;chrome.SetBounds(0,0,ClientSize.Width,ContentTop);chrome.Invalidate();
-            Put(masthead,48,174,home.LeftWidth,22,8.5f,true);Put(lblSave,right-260,143,260,16,8,false);
+            Put(masthead,48,174,home.LeftWidth,22,9,true);Put(lblSave,right-286,108,282,29,9,false);
             Put(headline,48,home.Y(206),home.LeftWidth,home.H(138),(UI.IsDark?31:33)*home.Compression,true);
-            RectangleF pathBox=home.PathBox;Put(homePath,pathBox.X+12,pathBox.Y+12,home.LeftWidth-208,home.H(22),9,false);Put(homeFind,pathBox.Right-188,pathBox.Y,92,pathBox.Height,9,false);Put(homeDirectory,pathBox.Right-88,pathBox.Y,88,pathBox.Height,9,false);
+            RectangleF pathBox=home.PathBox;
+            Put(homePath,pathBox.X+12,pathBox.Y+(pathBox.Height-18)/2,home.LeftWidth-183,home.H(22),9.5f,false);
+            Put(homeFind,pathBox.Right-155,pathBox.Y+2,87,pathBox.Height-4,9.5f,false);
+            Put(homeDirectory,pathBox.Right-66,pathBox.Y+2,64,pathBox.Height-4,9.5f,false);
             RectangleF play=home.Play;Put(btnPlay,play.X,play.Y,play.Width,play.Height,17*home.Compression,true);
-            float sy=home.Y(486);Put(dotSrv,54,sy+8,7,7,0,false);Put(lblSrv,70,sy,148,24,9,false);Put(dotGame,235,sy+8,7,7,0,false);Put(lblGame,251,sy,170,24,9,false);
+            float sy=home.Y(484);Put(dotSrv,54,sy+8,7,7,0,false);Put(lblSrv,70,sy,148,24,9.5f,false);Put(dotGame,268,sy+8,7,7,0,false);Put(lblGame,284,sy,home.LeftWidth-241,24,9.5f,false);
             RectangleF art=home.Ticket;Put(stage,art.X,art.Y,art.Width,art.Height,0,false);
-            Put(btnUpdate,48,home.Tools.Y,214,home.Tools.Height,9.5f,false);Put(more,274,home.Tools.Y,116,home.Tools.Height,9.5f,false);
-            Put(actionState,48,divider+17,w,25,9,false);Put(logTitle,48,divider+47,80,20,8,true);
+            RectangleF tools=home.Tools;float gap=10,third=(tools.Width-gap*2)/3;
+            Put(btnUpdate,tools.Left,tools.Y,third,tools.Height,10,false);
+            Put(wardrobeButton,tools.Left+third+gap,tools.Y,third+15,tools.Height,10,true);
+            Put(more,tools.Right-third+15,tools.Y,third-15,tools.Height,10,false);
+            Put(actionState,147,divider+17,w-190,24,9,false);Put(logTitle,48,divider+16,89,25,10.5f,true);
             RectangleF copy=home.CopyLog,clear=home.ClearLog;Put(copyLog,copy.X,copy.Y,copy.Width,copy.Height,0,false);Put(clearLog,clear.X,clear.Y,clear.Width,clear.Height,0,false);
             RectangleF logBox=home.Log;Put(txtOut,logBox.X,logBox.Y,logBox.Width,logBox.Height,8.5f,false);
             if(resourcePage!=null){resourcePage.Bounds=ClientRectangle;resourcePage.UpdateDpi(displayDpi);}
@@ -1957,7 +1989,7 @@ class MainForm:Form {
         WatchMenuHover(branch.DropDown);if(!RenderMode)MenuMotion.Attach(branch.DropDown);return branch;
     }
     void CycleGame(){SelectGame(Game==GameExperience.Million?GameExperience.Gakumas:GameExperience.Million);}
-    internal void SelectGame(bool shiny){SelectGame(shiny?GameExperience.Shiny:GameExperience.Gakumas);}
+    internal void SelectGame(bool million){SelectGame(million?GameExperience.Million:GameExperience.Gakumas);}
     internal void SelectGame(int next){
         if(next!=GameExperience.Gakumas&&next!=GameExperience.Million)next=GameExperience.Gakumas;
         if(shuttingDown||startupPending||resourcePage!=null&&!resourcePage.CanNavigate)return;navigationVersion++;
@@ -2084,6 +2116,7 @@ class MainForm:Form {
     }
     void PrepareAndRun(string name,string script,bool hook){
         if(stoppingAllServices||preparing||cur!=null&&!cur.HasExited)return;
+        if (name == "launch" && !IsOfficialMode() && !MasterAgeNotice.Accept(this, Mitm, ReadGameDir())) return;
         int generation=stopGeneration;stage.Spin();preparing=true;CancellationTokenSource searchSource=new CancellationTokenSource();directorySearch=searchSource;RefreshState();
         ThreadPool.QueueUserWorkItem(delegate{
             bool ready=false;try{ready=EnsureGamePath(searchSource.Token);if(ready&&!searchSource.IsCancellationRequested&&generation==stopGeneration&&!stoppingAllServices&&hook)EnsureHook();}
@@ -2431,8 +2464,8 @@ class MainForm:Form {
         bool game = GameRunning();
 
         lblSrv.Text = srv ? "服务运行中" : "服务未启动";
-        lblSrv.ForeColor = srv ? UI.Ok : UI.Bad;
-        dotSrv.DotColor = srv ? UI.Ok : UI.Bad;
+        lblSrv.ForeColor = srv ? UI.Ok : UI.Dim;
+        dotSrv.DotColor = srv ? UI.Ok : UI.DotOff;
         dotSrv.Invalidate();
 
         lblGame.Text = game ? "游戏运行中" : "游戏未运行";
@@ -2573,6 +2606,7 @@ class MainForm:Form {
 
     List<string> CheckLayout(){
         List<string> errors=new List<string>();
+        if(resourcePage!=null)errors.AddRange(resourcePage.CheckLayout());
         List<Control> visible=new List<Control>();foreach(Control c in Controls)visible.Add(c);foreach(Control c in chrome.Controls)visible.Add(c);
         foreach(Control c in visible){
             if(!c.Visible)continue;
@@ -2604,14 +2638,17 @@ class MainForm:Form {
         bool systemDark=false;form.readSystemDark=delegate{return systemDark;};
         string renderFixture=Path.Combine(target,"preference-fixture");Directory.CreateDirectory(renderFixture);form.Root=renderFixture;form.preferencePath=Path.Combine(renderFixture,"appearance-mode.txt");form.appearanceMode="system";form.SelectGame(false);
         form.appearanceMode="system";form.dayStyle="red";form.FollowSystemAppearance();
-        string[] names={"day-red","night-gold","day-bauhaus"};
-        report.Add("Only three styles: day red poster, night black-gold theatre, day Bauhaus.");
+        string[] names={"day-red","night-gold","day-million"};
+        report.Add("Daytime Gakumas, gold night and daytime Million.");
         report.Add("Native GDI/GDI+ rendering; scheduler callbacks exclude physical display presentation.");
         Expect(UI.Available("StagePass-Nonexistent-Font","Consolas")=="Consolas","missing-font fallback",report,ref passed);
         report.Add("Detected display refresh: "+DisplayInfo.Refresh(form)+" Hz");
         float[] densities=verify?new float[]{1,1.25f,1.5f,1.75f,2,2.5f,3}:new float[]{1};
         for(int style=0;style<3;style++){
             systemDark=style==1;form.SelectGame(style==2);form.FollowSystemAppearance();
+            Expect((style==2 ? form.Game==GameExperience.Million && UI.IsMillion && form.resourcePage is MillionPage :
+                form.Game==GameExperience.Gakumas && form.wardrobeButton.Visible) && UI.IsDark==systemDark,
+                names[style]+" rendered the requested game and appearance",report,ref passed);
             foreach(float d in densities){
                 form.displayDpi=(int)(96*d);form.ClientSize=new Size((int)(1100*d),(int)(760*d));form.ApplyLayout();Application.DoEvents();
                 List<string> errors=form.CheckLayout();Expect(errors.Count==0,names[style]+" @ "+d+"x layout "+string.Join("; ",errors.ToArray()),report,ref passed);
@@ -2679,13 +2716,13 @@ class MainForm:Form {
             systemDark=true;Message change=Message.Create(form.Handle,0x001A,IntPtr.Zero,IntPtr.Zero);form.WndProc(ref change);Application.DoEvents();
             Expect(UI.IsDark,"WM_SETTINGCHANGE updates system mode live",report,ref passed);
             form.SetAppearanceMode("light",null);Expect(!UI.IsDark&&!UI.IsBauhaus,"manual day ignores system dark",report,ref passed);
-            form.SelectGame(GameExperience.Million);Expect(!UI.IsDark&&UI.IsBauhaus,"Million owns the Bauhaus day palette",report,ref passed);
+            form.SelectGame(GameExperience.Million);Expect(!UI.IsDark&&UI.IsMillion&&form.resourcePage is MillionPage,"Million owns its day palette",report,ref passed);
             foreach(string setting in new[]{"system","light","dark"}){
                 form.SetAppearanceMode(setting,null);string previousRoot=RootOverride;RootOverride=renderFixture;
                 using(MainForm reopened=new MainForm())Expect(reopened.appearanceMode==setting&&reopened.millionGame&&reopened.resourcePage is MillionPage,"reopen restores game and "+setting+" brightness",report,ref passed);
                 RootOverride=previousRoot;
             }
-            form.SetAppearanceMode("system",null);systemDark=false;form.FollowSystemAppearance();Expect(UI.IsBauhaus&&!UI.IsDark,"system light restores Million Bauhaus",report,ref passed);
+            form.SetAppearanceMode("system",null);systemDark=false;form.FollowSystemAppearance();Expect(UI.IsMillion&&!UI.IsDark,"system light restores the Million palette",report,ref passed);
             form.SelectGame(false);form.hoverTarget=form.more;form.hoverAction=form.ShowUtilities;
             Point buttonPoint=form.more.PointToScreen(new Point(form.more.Width/2,form.more.Height/2));form.TryHoverOpen(buttonPoint);
             Expect(form.activeMenu!=null&&form.activeMenu.Visible,"More opens on hover",report,ref passed);
@@ -2756,14 +2793,28 @@ class MainForm:Form {
     static void Main(string[] args){
         DisplayInfo.Initialize();Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
         string render=null;bool verify=false,film=false;
+        bool closet=String.Equals(Path.GetFileNameWithoutExtension(Application.ExecutablePath),
+            "闪耀色彩衣橱",StringComparison.OrdinalIgnoreCase);
         for(int i=0;i<args.Length;i++){
             if(args[i]=="--root"&&i+1<args.Length)RootOverride=args[++i];
             else if(args[i]=="--render"&&i+1<args.Length)render=args[++i];
+            else if(args[i]=="--wardrobe")closet=true;
             else if(args[i]=="--verify")verify=true;else if(args[i]=="--film")film=true;
         }
         RenderMode=render!=null;string root=RootOverride??Path.GetDirectoryName(Application.ExecutablePath);
         try{
             if(RenderMode){FontStore.Load(root);using(MainForm form=new MainForm())RenderSuite(form,render,verify,film);}
+            else if(closet){
+                // A wardrobe-only session never starts game services or reads a sign-in profile.
+                FontStore.Load(root);
+                string style,mode=WindowsAppearance.ReadPreference(Path.Combine(root,"appearance-mode.txt"),out style);
+                UI.Theme(mode=="dark"||mode=="system"&&WindowsAppearance.ReadDark(),false);
+                using(var closetWindow=new ScspWardrobeDialog(root,DisplayInfo.Dpi(Cursor.Position)/96f,true)){
+                    closetWindow.ShowInTaskbar=true;
+                    closetWindow.StartPosition=FormStartPosition.CenterScreen;
+                    Application.Run(closetWindow);
+                }
+            }
             else RunDesktop(root,null,false);
         }catch(Exception ex){
             string dir=render??Path.GetDirectoryName(Application.ExecutablePath);try{Directory.CreateDirectory(dir);File.WriteAllText(Path.Combine(dir,"panel_crash.txt"),ex.ToString());}catch{}
