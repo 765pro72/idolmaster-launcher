@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import time
 import traceback
+from hashlib import sha256
 
 # The upstream runtime uses isolated mode. Only add this installation's tools.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -87,6 +88,63 @@ class Reporter:
                          message=message, pid=os.getpid(), time=int(time.time())))
 
 
+def _fingerprint(data):
+    return sha256(json.dumps(data, ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":")).encode()).hexdigest()
+
+
+def recover_pair(desktop, library):
+    """Repair an interrupted two-file publish while holding both writer locks."""
+    folder = desktop.parent / "ScspIndex"
+    journal = folder / "pending-wardrobe.json"
+    if not journal.exists():
+        return
+    record = load(journal)
+    paths = [desktop / "local-wardrobe.json", library / "live-cards.json"]
+    current = [load(p) if p.is_file() else None for p in paths]
+    old = record["before"]
+    if any(v != prev and _fingerprint(v) != stamp
+           for v, prev, stamp in zip(current, old, record["after"], strict=True)):
+        raise ValueError("同步中断后清单已被另外修改，保留当前文件与备份")
+    if [_fingerprint(x) for x in current] != record["after"]:
+        for path, v, prev in zip(paths, current, old, strict=True):
+            if v != prev:
+                if prev is None:
+                    path.unlink()
+                else:
+                    atomic_json(path, prev)
+    journal.replace(folder / "previous-wardrobe.json")
+
+
+def publish_pair(desktop, library, publication):
+    """Only expose completed preview and LIVE indexes to the running UI."""
+    preview, live = publication["preview"], publication["live"]
+    rows = {r["module"]: r for r in preview["outfits"] if r["status"] == "ready"}
+    for module, item in live["cards"].items():
+        original = rows[module]["card"]["id"]
+        if (item["original"] != original or item["module"] != module or
+                live["mapping"].get(original) != item["card"]["id"]):
+            raise ValueError("预览和演出卡不一致，已保留原清单 " + module)
+    paths = [desktop / "local-wardrobe.json", library / "live-cards.json"]
+    old = [load(p) if p.is_file() else None for p in paths]
+    for module, item in (old[1] or {}).get("cards", {}).items():
+        target = live["cards"].get(module)
+        if target is None or ("slots" in item["card"] and "slots" not in target["card"]):
+            raise ValueError("已验证的演出卡缺失或降级，保留原清单 " + module)
+    if old == [preview, live]:
+        return
+    journal = desktop.parent / "ScspIndex" / "pending-wardrobe.json"
+    if journal.exists():
+        raise ValueError("仍有上次同步的恢复记录")
+    atomic_json(journal, dict(before=old, after=[_fingerprint(preview), _fingerprint(live)]))
+    try:
+        for path, v, prev in zip(paths, (preview, live), old):
+            if v != prev:
+                atomic_json(path, v)
+    finally:
+        recover_pair(desktop, library)
+
+
 def sync(args):
     desktop = args.desktop.resolve(strict=True)
     actors_wardrobe.check_tools(desktop)
@@ -100,6 +158,14 @@ def sync(args):
             with redirect_stdout(reporter), redirect_stderr(log):
                 try:
                     reporter.status("start")
+                    library = actors_wardrobe.contained(desktop.parent, "LiveLibrary")
+                    if (folder / "pending-wardrobe.json").exists():
+                        with single_writer(library) as locked:
+                            if not locked:
+                                raise RuntimeError("演出卡正在更新，稍后重试")
+                            recover_pair(desktop, library)
+                    full = not args.index_only and not args.only and not args.basic_only
+                    publication = {} if full else None
                     file = folder / "settings.json"
                     settings = load(file) if file.exists() else {}
                     catalog = args.catalog or settings.get("catalog")
@@ -126,11 +192,12 @@ def sync(args):
                     corrected = actors_rig.audit(desktop, cache, native, args.workers, folder / "bindings.json")
                     result = actors_wardrobe.run(desktop, catalog, [cache], not args.index_only and not args.only,
                                                  args.only, args.workers, native=native, quick=not args.audit,
-                                                 alignment=corrected, bindings=load(folder / "bindings.json"))
-                    if not args.index_only and not args.only and not args.basic_only:
+                                                 alignment=corrected, bindings=load(folder / "bindings.json"),
+                                                 publication=publication)
+                    if full:
                         from actors_live import convert
                         problems = convert(desktop, [], False, min(3, args.workers),
-                                           incremental=not args.audit,
+                                           incremental=not args.audit, publication=publication,
                                            notify=lambda done, total: reporter.status("live", done, total))
                         if problems:
                             info = f"{problems} 套暂时仅供预览"

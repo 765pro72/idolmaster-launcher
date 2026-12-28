@@ -63,6 +63,120 @@ class Refresh(unittest.TestCase):
         self.assertTrue(row["modelOnly"])
         self.assertEqual(row["extras"], [])
 
+    def native(self, modules):
+        modules = ["m_head_01", "m_hair_01_001_00000", *modules]
+        nodes = {m: dict(prefab=m, bundles=[m], missing=[]) for m in modules}
+        return next(clothes.plan(None, {m: str(self.root) for m in nodes}, nodes,
+                                 names={1: "A"}))[0]
+
+    def test_guest_head_hair_and_matching_accessory(self):
+        dress = "m_dress_2398_86sl01_00"
+        ear = "m_acce_22398_86sl01_00_86"
+        hair = "m_hair_86_001_00000"
+        row = self.native([dress, "m_head_86", hair, ear,
+                           "m_acce_22398_86sl01_00_85", "m_acce_22398_86sl02_00_86"])
+        self.assertEqual(row["modules"], ["m_head_86", hair, dress])
+        self.assertEqual(row["extras"], [ear])
+        self.assertTrue(row["modelOnly"])
+        self.assertEqual(row["styleOwner"], 86)
+        partial = self.native([dress, hair, ear])
+        self.assertTrue(clothes.regressed(row, dict(partial, status="ready")))
+        self.assertFalse(clothes.regressed(partial, dict(row, status="ready")))
+
+    def test_guest_hair_only_stays_labelled_as_fitting(self):
+        dress = "m_dress_2414_83cmyn_00"
+        hair = "m_hair_83_001_00000"
+        hat = "m_acce_02414_83cmyn_00_83"
+        row = self.native([dress, hair, hat])
+        self.assertEqual(row["modules"], ["m_head_01", hair, dress])
+        self.assertEqual((row["modelOnly"], row["character"], row["styleOwner"]), (True, 1, 83))
+        self.assertEqual(row["extras"], [hat])
+        missing = self.native([dress, hair, "m_acce_02414_83cmyn_00_84"])
+        self.assertNotIn("styleOwner", missing)
+        self.assertTrue(clothes.regressed(row, dict(missing, status="ready")))
+        self.assertEqual(missing["extras"], [])
+
+    def test_shared_costume_uses_only_the_preview_wearers_headpiece(self):
+        dress = "m_dress_2851_an3tha_00"
+        hat = "m_acce_02851_an3tha_00_01"
+        parts = [dress, hat, "m_acce_02851_an3tha_00_02", "m_head_02", COMMON]
+        row = self.native(parts)
+        self.assertEqual(row["extras"], [hat])
+        self.assertEqual(row["modules"], ["m_head_01", "m_hair_01_001_00000", dress])
+        self.assertTrue(row["modelOnly"])
+        self.assertEqual(self.native(parts[::-1]), row)
+
+    def test_native_hair_never_borrows_another_costumes_preset(self):
+        row, _ = self.plan(absent=[COMMON])
+        self.assertEqual(row["modules"], ["m_head_02", SPECIAL, DRESS])
+        self.assertEqual(row["extras"], [BONNET])
+        other = "m_hair_02_071_48008"
+        nodes = {k: dict(prefab=k, bundles=[k], missing=[])
+                 for k in [DRESS, "m_head_02", other, "m_head_01", "m_hair_01_001_00000"]}
+        only, _ = next(clothes.plan(None, {m: str(self.root) for m in nodes}, nodes,
+                                    names={1: "A", 2: "B"}))
+        self.assertTrue(only["modelOnly"])
+        self.assertNotIn(other, only["modules"])
+        self.assertTrue(clothes.regressed(row, dict(only, status="ready")))
+
+    def test_guest_new_head_cannot_discard_hair_or_actual_accessory(self):
+        dress = "m_dress_2414_83cmyn_00"
+        hair = "m_hair_83_071_42414"
+        hat = "m_acce_02414_83cmyn_00_83"
+        row = self.native([dress, hair, hat])
+        self.assertEqual(row["modules"][1], hair)
+        self.assertEqual(row["styleOwner"], 83)
+        complete = self.native([dress, hair, hat, "m_head_83"])
+        self.assertEqual(complete["character"], 83)
+        self.assertFalse(clothes.regressed(row, dict(complete, status="ready")))
+        missing = self.native([dress, hat, "m_head_83", "m_hair_83_001_00000"])
+        self.assertTrue(clothes.regressed(row, dict(missing, status="ready")))
+        incomplete_card = dict(complete, status="ready", card={"accessories": []})
+        self.assertTrue(clothes.regressed(row, incomplete_card))
+        self.assertFalse(clothes.regressed(dict(row, card={"accessories": []}), incomplete_card))
+
+    def test_dependency_change_invalidates_even_when_prefab_is_unchanged(self):
+        first, parts = self.plan()
+        nodes = {m: dict(bundles=[m], missing=[]) for m in parts}
+        paths = {m: str(self.root) for m in (*parts, "switch-v1", "switch-v2")}
+        nodes[DRESS]["bundles"].append("switch-v1")
+        expanded = clothes.preview_inputs(self.desk, first, parts, nodes, paths, {})
+        self.assertEqual(len(expanded[DRESS]), 2)
+        repeat, parts = self.plan()
+        clothes.preview_inputs(self.desk, repeat, parts, nodes, paths, first)
+        self.assertEqual(repeat["key"], first["key"])
+        self.assertEqual(first["previewGraph"], repeat["previewGraph"])
+        new, parts = self.plan()
+        nodes[DRESS]["bundles"][-1] = "switch-v2"
+        clothes.preview_inputs(self.desk, new, parts, nodes, paths, first)
+        self.assertNotEqual(new["key"], first["key"])
+        self.assertNotEqual(new["previewGraph"], first["previewGraph"])
+        partial, parts = self.plan()
+        paths.pop("switch-v2")
+        clothes.preview_inputs(self.desk, partial, parts, nodes, paths, new)
+        self.assertEqual(partial["status"], "missing")
+        self.assertIn("incomplete-preview-graph", partial["missing"])
+
+    def test_aligned_outline_rebuilds_only_matching_geometry(self):
+        joints = {"Head", "CHIN", "NOSE"}
+        self.assertTrue(clothes._face_outline("FaceLine", joints))
+        self.assertFalse(clothes._face_outline("FaceLine", {"Head"}))
+        self.assertFalse(clothes._face_outline("face", joints))
+        row, _ = self.plan()
+        self.assertEqual(clothes.preview_key(self.desk, row), row["key"])
+        folder = self.desk / "ExternalModels" / ("wardrobe_" + row["key"] + "_base")
+        folder.mkdir(parents=True)
+        store.atomic_json(folder / "wardrobe-info.json", {"alignedParts": ["FaceLine"]})
+        self.assertNotEqual(clothes.preview_key(self.desk, row), row["key"])
+
+    def test_no_guest_choice_from_a_similar_series_or_producer(self):
+        for dress in ("m_dress_2409_85cmyn_00", "m_dress_0000_91pmdl_00"):
+            row = self.native([dress, "m_head_85", "m_hair_85_001_00000", "m_acce_02408_85cmyn_00_85",
+                               "m_head_91", "m_hair_91_001_00000", "m_acce_00000_91pmdl_00_91"])
+            self.assertNotIn("styleOwner", row)
+            self.assertEqual(row["extras"], [])
+            self.assertEqual(row["status"], "incompatible" if "91pm" in dress else "available")
+
     def test_incomplete_graph_keeps_verified_outfit_until_recovery(self):
         saved, _ = self.plan()
         self.install(saved)
@@ -127,6 +241,16 @@ class Refresh(unittest.TestCase):
         for name in live.REQUIRED:
             (folder / name).write_text("example")
         self.assertTrue(live.current_result(self.root, item, row, rev))
+        item.update(module=DRESS)
+        with patch.object(live, "reuse", return_value=item["card"]) as reuse:
+            self.assertTrue(live.pending_result(self.root, item, row))
+            self.assertFalse(live.pending_result(self.root, dict(item, module="other"), row))
+            self.assertFalse(live.pending_result(self.root, dict(item, original="other"), row))
+            reuse.assert_called_once()
+            reuse.return_value = dict(item["card"], slots=8)
+            self.assertFalse(live.pending_result(self.root, item, row))
+            reuse.side_effect = ValueError("damaged model")
+            self.assertFalse(live.pending_result(self.root, item, row))
         self.assertFalse(live.current_result(self.root, dict(item, original="other"), row, rev))
         self.assertFalse(live.current_result(self.root, item, row, "0000000000000000"))
         (folder / "SCSP.live").unlink()

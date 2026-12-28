@@ -3,7 +3,6 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
-using System.Reflection;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -14,31 +13,50 @@ static class ViewportCheck {
     const string light = @"{""paper"":""#f8f5ed"",""ink"":""#212827"",""sub"":""#696963"",""red"":""#df3c24"",""line"":""#e3ded3"",""hint"":""#fffdf8""}";
     public class Row { public string id {get;set;} public string module {get;set;} public int character {get;set;} public Row card {get;set;} }
     public class Index { public Row[] cards {get;set;} public Row[] outfits {get;set;} }
-    static async Task Exercise(string[] args, Form form, ScspViewport view) {
+    static bool Icons(string option) { return option=="--icons" || option=="--live-icons"; }
+    internal static async Task Exercise(string[] args, ScspViewport view) {
         var js=new JavaScriptSerializer {MaxJsonLength=32*1024*1024};
         var cards=js.Deserialize<Index>(File.ReadAllText(Path.Combine(args[0],"local-scsp.json"))).cards;
         var looks=js.Deserialize<Index>(File.ReadAllText(Path.Combine(args[0],"local-wardrobe.json"))).outfits;
         var browser=(WebView2)view.Controls[0];
-        if (args[2]=="--icons") {
+        if (Icons(args[2])) {
+            bool requireLive=args[2]=="--live-icons";
             var queue=new List<Row>(cards);
             foreach (var look in looks)if(look.card!=null)queue.Add(look);
-            int start=int.Parse(args[3]), stop=Math.Min(queue.Count,start+int.Parse(args[4]));
-            int errors=0;
+            int start=int.Parse(args[3]), count=int.Parse(args[4]);
+            if (start<0 || start>=queue.Count || count<1) throw new ArgumentOutOfRangeException("icon interval");
+            int stop=start+Math.Min(queue.Count-start,count);
+            int errors=0, reused=0, rendered=0, live=0;
             for(int i=start;i<stop;i++) {
                 var row=queue[i];
-                string id=row.card==null ? row.id : row.card.id;
-                string icon=Path.Combine(Directory.GetParent(args[0]).FullName,"ScspIndex","Thumbnails-v2",id+".png");
-                if(File.Exists(icon))continue;
-                view.SelectCard(id,row.character,row.card!=null);
-                var due=DateTime.UtcNow.AddSeconds(12);
-                while(view.ReadyId!=id && String.IsNullOrWhiteSpace(view.Diagnostic) && DateTime.UtcNow<due) await Task.Delay(25);
-                if(view.ReadyId!=id || !File.Exists(icon)) {
-                    Console.WriteLine("FAIL "+i+" "+id+" "+row.module+" "+view.Diagnostic);
+                bool outfit=row.card!=null;
+                string id=outfit ? row.card.id : row.id;
+                try {
+                    // The static id stays the same on a LIVE update. Require
+                    // the effective revision even when the PNG already exists.
+                    string expected, current;
+                    bool cached=view.HasThumbnail(id,row.character,outfit,out expected);
+                    if (requireLive && outfit && expected==null)
+                        throw new InvalidDataException("No matching LIVE export");
+                    if (cached) reused++;
+                    else {
+                        view.SelectCard(id,row.character,outfit);
+                        var due=DateTime.UtcNow.AddSeconds(12);
+                        while(view.ReadyId!=id && String.IsNullOrWhiteSpace(view.Diagnostic) && DateTime.UtcNow<due) await Task.Delay(25);
+                        if(view.ReadyId!=id || view.ReadyLiveId!=expected ||
+                            !view.HasThumbnail(id,row.character,outfit,out current) || current!=expected)
+                            throw new InvalidDataException("Preview or thumbnail did not match "+(expected??id)+" "+view.Diagnostic);
+                        rendered++;
+                        if(i%20==0) Console.WriteLine("Rendered "+i+" "+id+" "+expected);
+                    }
+                    if(expected!=null) live++;
+                } catch (Exception error) {
+                    Console.WriteLine("FAIL "+i+" "+id+" "+row.module+" "+error.Message);
                     errors++;
                     if(errors>=5)break;
-                } else if (i%20==0) Console.WriteLine("Rendered "+i+" "+id);
+                }
             }
-            Console.WriteLine("Interval "+start+" to "+stop+" errors "+errors);
+            Console.WriteLine("Interval "+start+" to "+stop+" errors "+errors+" rendered "+rendered+" reused "+reused+" live "+live);
             Environment.ExitCode=errors==0 ? 0:1;
             return;
         }
@@ -61,7 +79,7 @@ static class ViewportCheck {
             await Task.Delay(420);
             using(var f=File.Create(Path.Combine(args[1],key+".png")))
                 await browser.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,f);
-            Console.WriteLine("PASS "+key);
+            Console.WriteLine("PASS "+key+" "+id+" "+(view.ReadyLiveId??"static"));
             if (i==2) {
                 await browser.CoreWebView2.ExecuteScriptAsync("document.getElementById('home').click();document.getElementById('wave').click()");
                 await Task.Delay(515);
@@ -75,11 +93,11 @@ static class ViewportCheck {
         Application.EnableVisualStyles();
         Directory.CreateDirectory(args[1]);
         using (var form=new Form {StartPosition=FormStartPosition.Manual,Location=new Point(-4500,-4500),
-            ShowInTaskbar=false,ClientSize=args[2]=="--icons" ? new Size(260,260) : new Size(625,466)}) {
+            ShowInTaskbar=false,ClientSize=Icons(args[2]) ? new Size(260,260) : new Size(625,466)}) {
             var view=new ScspViewport(args[0],light,s=>{if (s!="")Console.WriteLine(s);});
             form.Controls.Add(view);
             form.Shown+=async delegate {
-                try { await Exercise(args,form,view); }
+                try { await Exercise(args,view); }
                 catch (Exception e) { Console.WriteLine(e); Environment.ExitCode=1; }
                 finally { form.Close(); }
             };

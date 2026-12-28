@@ -35,6 +35,8 @@ sealed partial class ScspWardrobeDialog : Form
         public bool unlisted { get; set; }
         public bool retained { get; set; }
         public bool modelOnly { get; set; }
+        public int? styleOwner { get; set; }
+        public string[] modules { get; set; }
         public string reason { get; set; }
         public string costume { get; set; }
         public string module { get; set; }
@@ -47,7 +49,51 @@ sealed partial class ScspWardrobeDialog : Form
         public string Terms;
         public bool Ready { get { return status == "ready" && card != null && card.body &&
             Regex.IsMatch(card.id ?? "", @"\Arig_[A-Za-z0-9_-]{1,60}\z"); } }
-        public string Name { get { return (Ready ? card.name : performer) ?? ""; } }
+        public bool Producer { get { return !Person && status=="incompatible" && character==91 &&
+            Regex.IsMatch(module ?? "", @"\Am_dress_[0-9]{4,6}_91pm[a-z0-9_]+\z"); } }
+        // A fitting model supplies the face, not the identity of the wearer.
+        // Only describe a specific hairstyle when its module agrees with the index.
+        int? FittingStyle {
+            get {
+                if (!modelOnly || !Ready || !styleOwner.HasValue || modules==null || modules.Length<3 ||
+                    modules[0]!="m_head_"+character.ToString("00") || modules[2]!=module ||
+                    !(modules[1] ?? "").StartsWith("m_hair_"+styleOwner.Value.ToString("00")+"_",StringComparison.Ordinal))
+                    return null;
+                return styleOwner;
+            }
+        }
+        public string Name {
+            get {
+                if (Producer) return "制作人";
+                if (!modelOnly) return !String.IsNullOrWhiteSpace(performer) ? performer : (Ready ? card.name : "") ?? "";
+                int? style=FittingStyle;
+                if (!style.HasValue) return "通用试穿";
+                return style==character ? "试穿模特 "+character.ToString("00") : style.Value.ToString("00")+" 号发型试穿";
+            }
+        }
+        public string FittingNote {
+            get {
+                if (!modelOnly || !Ready) return "";
+                int? style=FittingStyle;
+                if (!style.HasValue) return "服装归属未确认";
+                return style==character ? character.ToString("00")+" 号头部和发型" :
+                    "借用 "+character.ToString("00")+" 号头部";
+            }
+        }
+        public void BuildTerms() {
+            Terms=Name+" "+Title+" "+module+" "+FittingNote+" "+reason+" "+
+                String.Join(" ",(aliases ?? new Alias[0]).Select(a=>a.id+" "+a.name+" "+a.title));
+            int? style=FittingStyle;
+            if (style.HasValue) {
+                string id=style.Value.ToString("00");
+                // Preserve searches by the old SCSP number without indexing
+                // the borrowed face's name as the owner of the costume.
+                Terms+=" SCSP "+id+" 发型 "+id+" m_hair_"+id+" m_head_"+character.ToString("00");
+            }
+        }
+        public bool Matches(string query) {
+            return String.IsNullOrEmpty(query) || Terms.IndexOf(query,StringComparison.OrdinalIgnoreCase)>=0;
+        }
         public string Title { get { return Person ? "人物卡" : costume ?? ""; } }
         public override string ToString() { return Name + "   " + Title; }
     }
@@ -81,7 +127,11 @@ sealed partial class ScspWardrobeDialog : Form
     readonly List<RoundBtn> buttons = new List<RoundBtn>();
     readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
     readonly List<Look> rows = new List<Look>();
-    readonly Dictionary<string, Image> icons = new Dictionary<string, Image>();
+    sealed class CachedIcon {
+        public Image Picture;
+        public string Stamp, Source;
+    }
+    readonly Dictionary<string, CachedIcon> icons = new Dictionary<string, CachedIcon>();
     readonly ComboBox filter = new WardrobeSelect(), target = new WardrobeSelect(), parts = new WardrobeSelect();
     readonly TextBox search = new TextBox();
     readonly ListBox list = new ListBox();
@@ -94,7 +144,7 @@ sealed partial class ScspWardrobeDialog : Form
     const string Guide = "拖动旋转   ·   滚轮缩放   ·   双击回正";
     readonly RoundBtn save, scan, more, browse, apply, restore;
     readonly Dictionary<int, int> wardrobeCounts = new Dictionary<int, int>();
-    bool filling;
+    bool filling, automaticFilter;
     int ownerId, returnTop, returnGroup;
     string returnSearch = "";
     Look returnItem;
@@ -293,16 +343,18 @@ sealed partial class ScspWardrobeDialog : Form
 
         filter.SelectedIndexChanged += delegate {
             if (filling) return;
+            automaticFilter=false;
             if (ownerId > 0 && filter.SelectedIndex != 5) EndBrowse();
             FilterRows();
         };
         search.TextChanged += delegate {
             if (filling) return;
-            string query = search.Text.Trim();
-            if (filter.SelectedIndex == 0 && (Regex.IsMatch(query, "^[0-9]{3,}$") ||
-                    query.StartsWith("m_dress_", StringComparison.OrdinalIgnoreCase))) {
-                filter.SelectedIndex = 1;
-            } else FilterRows();
+            int group=SearchGroup(search.Text.Trim());
+            if (group!=filter.SelectedIndex) {
+                filter.SelectedIndex=group;
+                automaticFilter=group!=0;
+            }
+            else FilterRows();
         };
         list.SelectedIndexChanged += delegate { if (!filling) SelectItem(); };
         list.MouseDoubleClick += delegate(object sender, MouseEventArgs ev) {
@@ -448,10 +500,7 @@ sealed partial class ScspWardrobeDialog : Form
                 if (index.outfits != null) fresh.AddRange(index.outfits.OrderBy(x => x.Ready ? 0 : 1));
                 lastRead = version;
             }
-            foreach (Look x in fresh) {
-                x.Terms = x.Name + " " + x.Title + " " + x.module + " " +
-                    String.Join(" ", (x.aliases ?? new Alias[0]).Select(a => a.id + " " + a.name + " " + a.title));
-            }
+            foreach (Look x in fresh) x.BuildTerms();
             rows.Clear(); rows.AddRange(fresh);
             wardrobeCounts.Clear();
             foreach (var group in rows.Where(x => !x.Person && x.Ready && !x.modelOnly).GroupBy(x => x.character))
@@ -463,6 +512,18 @@ sealed partial class ScspWardrobeDialog : Form
         } catch (Exception) { status.Text = "清单读取失败，已保留当前列表"; }
     }
     Look Selected { get { return list.SelectedItem as Look; } }
+    int SearchGroup(string query) {
+        // Re-evaluate auto-selected groups as the user types (e.g. 0000
+        // and 0004 share a prefix), while respecting a manual scope.
+        int current=filter.SelectedIndex;
+        if (current!=0 && (!automaticFilter || current>2)) return current;
+        bool number=Regex.IsMatch(query, "^[0-9]{3,}$");
+        if (!number && !query.StartsWith("m_dress_",StringComparison.OrdinalIgnoreCase) &&
+            (query.Length<2 || rows.Any(x=>x.Person && x.Matches(query)) ||
+             !rows.Any(x=>x.modelOnly && x.Matches(query)))) return 0;
+        // Standalone models belong in All and Review, never in wearable outfits.
+        return rows.Any(x=>x.Producer && x.Matches(query)) ? 2 : 1;
+    }
     void EndBrowse() {
         ownerId = 0;
         if (filter.Items.Count > 5) filter.Items.RemoveAt(5);
@@ -512,7 +573,7 @@ sealed partial class ScspWardrobeDialog : Form
                     (group == 0 && !x.Person) || (group == 1 && (x.Person || !x.Ready)) ||
                     (group == 3 && (x.Person || (CanPerform(x) && !x.retained &&
                          (x.omitted == null || x.omitted.Length==0)) || x.status == "available"))) continue;
-                if (q.Length > 0 && x.Terms.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                if (!x.Matches(q)) continue;
                 int i = list.Items.Add(x);
                 if (previous != null && previous.module == x.module && x.Person == previous.Person) found = i;
             }
@@ -520,7 +581,8 @@ sealed partial class ScspWardrobeDialog : Form
             if (found >= 0 && top >= 0 && found >= top && found < top + Math.Max(1,list.Height/list.ItemHeight))
                 list.TopIndex = top;
         } finally { list.EndUpdate(); filling = false; }
-        count.Text = list.Items.Count==0 ? "未找到匹配项，试试服装编号" : "共 " + list.Items.Count.ToString("N0") + " 项";
+        count.Text = list.Items.Count>0 ? "共 " + list.Items.Count.ToString("N0") + " 项" :
+            q.Length>0 && rows.Any(x=>x.Producer && x.Matches(q)) ? "制作人模型可在「待检查」中查看" : "未找到匹配项，试试服装编号";
         SelectItem();
     }
     string Art(Look item, bool face) {
@@ -530,10 +592,47 @@ sealed partial class ScspWardrobeDialog : Form
     static Image ImageAt(string path) {
         if (String.IsNullOrEmpty(path) || !File.Exists(path)) return null;
         try {
-            using (var file = File.OpenRead(path))
+            using (var file = File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete))
             using (var image = Image.FromStream(file))
                 return new Bitmap(image);
         } catch (Exception) { return null; }
+    }
+    void ClearIcons() {
+        foreach (var entry in icons.Values) entry.Picture.Dispose();
+        icons.Clear();
+    }
+    Image RowImage(string file, string source) {
+        if (file==null) return null;
+        try {
+            var info=new FileInfo(file);
+            if (!info.Exists) return null;
+            string stamp=info.LastWriteTimeUtc.Ticks+"-"+info.Length;
+            CachedIcon cached;
+            if (icons.TryGetValue(file,out cached)) {
+                if (cached.Stamp==stamp && cached.Source==source) return cached.Picture;
+                cached.Picture.Dispose();
+                icons.Remove(file);
+            }
+            if (source!=null) {
+                var marker=new FileInfo(file+".rev");
+                // Older static-only installations have unmarked previews.
+                // An old PNG is never proof of a newer LIVE revision.
+                if (!marker.Exists) {
+                    if (!source.StartsWith("static\n",StringComparison.Ordinal)) return null;
+                } else {
+                    if (marker.Length>1024 || (marker.Attributes & FileAttributes.ReparsePoint)!=0) return null;
+                    string revision=ReadText(marker.FullName);
+                    if (!revision.StartsWith(source,StringComparison.Ordinal) ||
+                        !revision.EndsWith("\n"+stamp,StringComparison.Ordinal)) return null;
+                }
+            }
+            var image=ImageAt(file);
+            if (image==null) return null;
+            if (icons.Count>90) ClearIcons();
+            icons.Add(file,new CachedIcon{ Picture=image,Stamp=stamp,Source=source });
+            return image;
+        } catch(IOException) {} catch(UnauthorizedAccessException) {}
+        return null;
     }
     void UpdateSelectionCaption() {
         Look x = Selected;
@@ -556,9 +655,9 @@ sealed partial class ScspWardrobeDialog : Form
             var current = SourceLook(x);
             string note = current != null && current.retained ? "使用上次完整造型" :
                 !CanPerform(current) ? x.Person && concertCounts.ContainsKey(x.character) ?
-                "默认服装仅供预览，可从「她的服装」选择" : "仅供预览" :
-                x.modelOnly ? "通用试穿模特" : "";
-            subtitle.Text = (note.Length == 0 ? "" : note + "   ·   ") +
+                "默认服装仅供预览，可从「她的服装」选择" : "仅供预览" : "";
+            subtitle.Text = (x.FittingNote.Length==0 ? "" : x.FittingNote+"   ·   ") +
+                (note.Length == 0 ? "" : note + "   ·   ") +
                 tags + (variants > 1 ? "   ·   " + variants + " 个共用套装" : "") +
                 (x.omitted != null && x.omitted.Length > 0 ? "   ·   配饰不全" : "") + "      " + code;
         }
@@ -581,7 +680,7 @@ sealed partial class ScspWardrobeDialog : Form
         switch (item.status) {
             case "missing": return "缺少 " + (item.missing == null ? 0 : item.missing.Length) + " 个文件";
             case "error": return "模型检查未通过";
-            case "incompatible": return item.reason ?? "骨架不匹配";
+            case "incompatible": return item.Producer ? "制作人使用独立骨架，无法换装" : item.reason ?? "骨架不匹配";
             case "available": return "等待转换";
             default: return item.Ready ? "可用" : "缺少模型";
         }
@@ -598,13 +697,13 @@ sealed partial class ScspWardrobeDialog : Form
         var area = new Rectangle(size(12), e.Bounds.Top + size(7), size(48), size(48));
         using (var path = UI.Round(area, size(9))) {
             using (var brush = new SolidBrush(UI.Blend(bg, UI.Dim, .13f))) g.FillPath(brush, path);
-            string icon = x.Ready ? Path.Combine(statePath,"Thumbnails-v2",x.card.id+".png") : null;
-            bool posed=icon!=null && File.Exists(icon);
-            string file = posed ? icon : Art(x, true);
-            if (file != null) {
-                if (icons.Count > 90) { foreach (Image i in icons.Values) if (i != null) i.Dispose(); icons.Clear(); }
-                if (!icons.ContainsKey(file)) icons.Add(file, ImageAt(file));
-                Image picture = icons[file];
+            if (x.Ready) {
+                string live;
+                string source=!x.Person && liveIds.TryGetValue(x.card.id,out live) ? live : "static";
+                var picture=RowImage(Path.Combine(statePath,"Thumbnails-v2",x.card.id+".png"),
+                    source+"\n"+x.card.id+"|"+x.character+"|");
+                bool posed=picture!=null;
+                if (!posed) picture=RowImage(Art(x,true),null);
                 if (picture != null) {
                     var state = g.Save();
                     g.SetClip(path);
@@ -624,8 +723,8 @@ sealed partial class ScspWardrobeDialog : Form
         string label = x.Ready ? x.Person ?
             (wardrobeCounts.TryGetValue(x.character, out available) ? available + " 套服装    ·    " +
              perform + " 套可演出" : "SCSP    /    " + x.character.ToString("00")) :
-            (x.retained ? "已保留  " : !CanPerform(x) ? "预览  " : x.unlisted ? "试穿  " : "") +
-            x.Name + "    /    " + (x.module ?? "").Replace("m_dress_", "").ToUpperInvariant() : State(x);
+            (x.retained ? "已保留  " : !CanPerform(x) ? "预览  " : x.unlisted && !x.modelOnly ? "试穿  " : "") +
+            x.Name + "    /    " + (x.modelOnly ? x.FittingNote : (x.module ?? "").Replace("m_dress_", "").ToUpperInvariant()) : State(x);
         TextRenderer.DrawText(g, label, small, box, x.Ready ? UI.Dim : UI.Bad, style);
     }
     static bool Verified(string file, string expected) {
@@ -763,7 +862,7 @@ sealed partial class ScspWardrobeDialog : Form
             frames.Dispose();
             stageTimer.Dispose();
             if (worker != null) worker.Dispose();
-            foreach (Image i in icons.Values) if (i != null) i.Dispose();
+            ClearIcons();
             foreach (Font f in fonts) f.Dispose();
         }
         base.Dispose(disposing);

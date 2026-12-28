@@ -6,7 +6,9 @@ module never writes to a bundle, game directory or previously accepted card.
 """
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
+import math
 import re
 
 
@@ -52,25 +54,55 @@ class _Selected:
         return getattr(self._original, attr)
 
 
-def _switch_exclusions(env, audit):
-    """Use the first authored VOYGER01 state for a static, unassigned costume."""
+def _switch_exclusions(env, audit, modules=None):
+    """Choose the prefab's first outfit state and retain all shared geometry.
+
+    For a direct SCSP look, never concatenate mutually exclusive hairstyles,
+    hats, shoes, wet/dry coats or colour variants. Leave unrelated, optional
+    props and texture-only controls alone.
+    """
     excluded = set()
+    selected = set(modules or ())
+    plan = {}
     for obj in env.objects:
         if obj.type.name != "MonoBehaviour":
             continue
         owner = obj.assets_file
-        if not any(Path(p).stem.lower().startswith("m_dress_") for p in owner.container):
+        refs = {Path(p).stem.casefold() for p in owner.container if p.lower().endswith(".prefab")}
+        if selected:
+            if not refs & selected:
+                continue
+            # Skip unrelated scripts without resolving their dependencies.
+            node = getattr(getattr(obj, "serialized_type", None), "node", None)
+            if node and not any(t.m_Name == "switchUnitData" for t in node.m_Children):
+                continue
+        elif not any(p.startswith("m_dress_") for p in refs):
             continue
         script = obj.read().m_Script
         if not script.path_id or script.read().m_ClassName != "SwitchModel":
             continue
         data = obj.read_typetree()
-        if not data.get("m_Enabled") or data.get("switchID") != "VOYGER01":
+        control = data.get("switchID", "")
+        if not data.get("m_Enabled") or data.get("switchMaterialRenderer") or data.get("texture"):
+            continue
+        if selected:
+            if control not in {"", "Shoes", "Swimsuit", "NightP_hair", "Utakat_Paleo", "HandsGlobes",
+                               "VOYGER01", "VOYGER02", "VOYGER03", "219_OverLH"}:
+                continue
+        elif control != "VOYGER01":
             continue
         states = data["switchUnitData"]
-        if len(states) < 2 or not all(s.get("listMesh") for s in states):
+        if len(states) < 2 or not states[0].get("listMesh") or not any(
+                s.get("listMesh") for s in states[1:]):
+            continue
+        # A prefab may have an empty controller beside the populated one
+        # (2675 has two Shoes controllers). A Unity null PPtr is (0, 0).
+        # Do not skip missing assets or a partially resolved switch.
+        if all(ref["m_FileID"] == ref["m_PathID"] == 0
+               for state in states for ref in state["listMesh"]):
             continue
         ids = []
+        names = set()
         for state in states:
             group = set()
             for ref in state["listMesh"]:
@@ -79,11 +111,280 @@ def _switch_exclusions(env, audit):
                 item = owner.objects[ref["m_PathID"]]
                 if item.type.name != "GameObject":
                     raise ValueError("Unknown outfit switch type")
+                if not control:
+                    names.add(item.read().m_Name.casefold())
                 group.add((owner.name, item.path_id))
             ids.append(group)
-        excluded.update(set.union(*ids[1:]) - ids[0])
-        audit["switch"] = {"name": data["switchID"], "index": 0, "states": len(ids)}
+        if not control and not ("roomshoes" in names and names & {"shoes", "shose"}):
+            continue
+        inactive = set.union(*ids[1:]) - ids[0]
+        if not inactive:
+            continue
+        excluded.update(inactive)
+        info = {"name": control or "Shoes", "index": 0, "states": len(ids)}
+        if selected:
+            plan[min(refs & selected)] = dict(info, hidden=len(inactive))
+        else:
+            audit["switch"] = info
+    if plan:
+        audit["outfitStates"] = plan
     return excluded
+
+
+def active_state(env, modules, audit):
+    """Use the same renderer list for geometry, reflection and material passes."""
+    excluded = _switch_exclusions(env, audit, modules)
+    if not excluded:
+        return env
+    return _Selected(env, [o for o in env.objects if not (
+        o.type.name == "SkinnedMeshRenderer"
+        and (o.assets_file.name, o.read().m_GameObject.path_id) in excluded)])
+
+
+def fold_toe_tips(parts):
+    """Move strong terminal weights to their actual toes before rig fitting.
+
+    The target has no terminal joint. Its fallback would send these weights
+    to the ankle even though the terminal is a child of the moving toe.
+    Only the affected costume calls this, leaving weak secondary rigs intact.
+    """
+    import numpy as np
+
+    plans = []
+    for _, part, *_ in parts:
+        names = [b[0] for b in part["b"]]
+        indices, weights = np.asarray(part["i"]), np.asarray(part["w"])
+        for side in ("Left", "Right"):
+            toe, tip = side + "Toe", side + "Toe_null"
+            if tip not in names:
+                continue
+            index = names.index(tip)
+            used = (indices == index) & (weights > 0)
+            if not used.any() or weights[used].max() < .25:
+                continue
+            if names.count(tip) != 1 or names.count(toe) != 1 or part["b"][index][1] != toe:
+                raise ValueError("Ambiguous terminal toe binding")
+            plans.append((part, index, names.index(toe), np.flatnonzero(used.any(axis=1))))
+    count = 0
+    for part, src, dst, rows in plans:
+        ii, ww = np.array(part["i"], copy=True), np.array(part["w"], copy=True)
+        for row in rows:
+            # A source vertex can already have a nonzero parent influence.
+            # Coalesce the two before export so no repeated joint survives.
+            influence = {}
+            for joint, weight in zip(ii[row], ww[row]):
+                if weight > 0:
+                    key = dst if joint == src else int(joint)
+                    influence[key] = influence.get(key, 0.) + float(weight)
+            ii[row] = 0
+            ww[row] = 0
+            for j, (joint, weight) in enumerate(sorted(influence.items(), key=lambda p: -p[1])):
+                ii[row, j], ww[row, j] = joint, weight
+        part["i"], part["w"] = ii, ww
+        count += len(rows)
+    return count
+
+
+def shoe_reference(env, active):
+    """Read skinning only from the switched-off pair on the very same dress."""
+    from UnityPy.helpers.MeshHelper import MeshHandler
+    from source_skin import resolve_skin
+    from actors_rig import binding
+
+    visible = {(o.assets_file.name, o.path_id) for o in active.objects if o.type.name == "SkinnedMeshRenderer"}
+    boots, indoor = [], []
+    for obj in env.objects:
+        if obj.type.name != "SkinnedMeshRenderer":
+            continue
+        skin = obj.read()
+        key = obj.assets_file.name, obj.path_id
+        label = skin.m_GameObject.read().m_Name.casefold()
+        if label in ("shoes", "shose") and key in visible:
+            boots.append(key[0])
+        if label == "roomshoes" and key not in visible:
+            indoor.append((key[0], skin))
+    if len(boots) != 1 or len(indoor) != 1 or boots[0] != indoor[0][0]:
+        raise ValueError("No unique matching shoe reference")
+    skin = indoor[0][1]
+    mesh = skin.m_Mesh.read()
+    data = MeshHandler(mesh)
+    data.process()
+    bones = binding(skin, mesh)
+    indices, weights = resolve_skin(data, len(bones), mesh.m_Name)
+    return dict(b=bones, i=indices, w=weights, v=data.m_Vertices)
+
+
+def bind_stage_shoes(parts, source):
+    """Repair a rejected boot mesh whose soles are bound entirely to the shins.
+
+    Use the alternate shoes to verify joint placement and spatial coverage.
+    Rebuild the ankle and toe blend in rest space. Preserve the stage shoe
+    geometry, UVs, materials, knee seam and weights above the blend.
+    """
+    import numpy as np
+
+    candidates = [p for name, p, *_ in parts if name.casefold() in ("shoes", "shose")]
+    if len(candidates) != 1 or not source:
+        raise ValueError("Expected one pair of stage shoes")
+    p = candidates[0]
+    names = [x[0] for x in p["b"]]
+    if (names != [x[0] for x in source["b"]]
+            or not np.allclose([x[2] for x in p["b"]], [x[2] for x in source["b"]], atol=1.e-5, rtol=0)):
+        raise ValueError("Incompatible shoe reference skeleton")
+    v, ref = np.asarray(p["v"]), np.asarray(source["v"])
+    weights, indices = np.asarray(p["w"]).copy(), np.asarray(p["i"]).copy()
+    rw, ri = np.asarray(source["w"]), np.asarray(source["i"])
+    if (not np.isfinite(v).all() or not np.isfinite(ref).all() or not np.isfinite(rw).all()
+            or not np.isfinite(weights).all() or np.any(rw < 0) or np.any(weights < 0)):
+        raise ValueError("Invalid shoe geometry or weights")
+    changed = {}
+    def smooth(t):
+        t = np.clip(t, 0., 1.)
+        return t * t * (3. - 2. * t)
+
+    for side in ("Left", "Right"):
+        labels = [side + suffix for suffix in ("Leg", "Foot", "Toe")]
+        if any(names.count(label) != 1 for label in labels):
+            raise ValueError("Ambiguous shoe joints")
+        joints = [names.index(label) for label in labels]
+        leg, foot, toe = joints
+        ankle = np.linalg.inv(p["b"][foot][2])[:3, 3]
+        knee = np.linalg.inv(p["b"][leg][2])[:3, 3]
+        length = knee[1] - ankle[1]
+        if length <= 0 or not np.isfinite(length):
+            raise ValueError("Unexpected shoe axes")
+        pivot = np.linalg.inv(p["b"][toe][2])[:3, 3]
+        if not np.isfinite(pivot).all() or pivot[2] <= ankle[2]:
+            raise ValueError("Unexpected toe direction")
+        high = ankle[1] + length * .414
+        rows = np.flatnonzero((v[:, 1] < high) & ((indices == leg) & (weights > .95)).any(axis=1))
+        if (len(rows) < 32 or np.any(np.isin(indices, [foot, toe]) & (weights > .05))
+                or np.any((weights[rows] > 0) & ~np.isin(indices[rows], joints))):
+            raise ValueError("Not the missing ankle binding case")
+        blend = np.stack([(rw * (ri == j)).sum(axis=1) for j in joints], axis=1)
+        usable = (blend.sum(axis=1) > .999) & (ref[:, 1] < high + length * .1)
+        ref_pos, ref_weights = ref[usable], blend[usable]
+        if len(ref_pos) < 32 or ref_weights[:, 1].max() < .8 or ref_weights[:, 2].max() < .5:
+            raise ValueError("No complete foot in the alternative shoe")
+        # Nearest-surface skinning gives discontinuous gradients between the
+        # tongue, ankle and boot shaft. Share one continuous field across UV
+        # seams and layers. All distances scale with the bind-pose shin.
+        for offset in range(0, len(rows), 128):
+            batch = rows[offset:offset + 128]
+            diff = (v[batch, None, :] - ref_pos) / length
+            distance = np.einsum("ijk,ijk->ij", diff, diff)
+            nearest = distance.min(axis=1, keepdims=True)
+            if nearest.max() > .21 ** 2:
+                raise ValueError("Stage shoes are outside reference coverage")
+            y = (v[batch, 1] - ankle[1]) / length
+            forward = (v[batch, 2] - ankle[2]) / length
+            rise = .21 * np.clip(forward, 0., 1.)
+            support = 1. - smooth((y + .22 - rise) / (.22 + .414 - rise))
+            tip = .70 * smooth(.5 + (v[batch, 2] - pivot[2]) / (.38 * length))
+            tip *= 1. - smooth((y + .02) / .35)
+            mix = np.stack([1. - support, support * (1. - tip), support * tip], axis=1)
+            order = np.argsort(-mix, axis=1)
+            weights[batch] = 0
+            indices[batch] = 0
+            weights[batch, :3] = np.take_along_axis(mix, order, axis=1)
+            indices[batch, :3] = np.asarray(joints)[order]
+        sole = rows[v[rows, 1] < ankle[1] - length * .15]
+        support = np.isin(indices[sole], [foot, toe])
+        if len(sole) < 10 or np.mean((support * weights[sole]).sum(axis=1)) < .9:
+            raise ValueError("Unstable sole after fitting")
+        changed[side] = len(rows)
+    p["i"], p["w"] = indices, weights
+    return changed
+
+
+def _reference_files(groups, modules):
+    """Resolve bundles that also contain a complete reference outfit or hair rig.
+
+    Each group holds the owning prefab names and all its rendered mesh keys.
+    Never infer ownership merely from a shared texture or renderer name.
+    """
+    selected = set(modules)
+    dresses = {s for s in selected if s.startswith("m_dress_")}
+    if len(dresses) != 1:
+        return set()
+
+    def torso(keys):
+        return any(k[0].startswith("bodyskin") or k[0] in ("body", "m_body") for k in keys)
+
+    def complete_hair(keys):
+        names = {item[0] for item in keys}
+        return {"fronthair", "backhair"} <= names
+
+    has_dress = False
+    styles = {s for s in selected if s.startswith("m_hair_")}
+    has_hair = len(styles) == 1 and any(
+        refs & styles and complete_hair(keys) for refs, keys in groups.values())
+    owned = []
+    for refs, keys in groups.values():
+        if refs & dresses and torso(keys):
+            has_dress = True
+            owned.append(Counter(keys))
+        elif any(s.startswith(("m_hair_", "m_acce_")) for s in refs & selected):
+            owned.append(Counter(keys))
+    hidden = set()
+    for origin, (refs, keys) in groups.items():
+        if refs & selected or not keys:
+            continue
+        if (has_dress and refs and all(s.startswith("m_dress_") for s in refs) and torso(keys)):
+            hidden.add(origin)
+        elif (has_hair and refs and all(s.startswith("m_hair_") for s in refs) and complete_hair(keys)):
+            # Some dependencies include an entire second prefab sharing a
+            # material. A lone extra lock or an unlabelled rig is ambiguous.
+            hidden.add(origin)
+        elif not refs and Counter(keys) in owned:
+            hidden.add(origin)
+    return hidden
+
+
+def _surface_key(mesh):
+    """Geometry identity across unlabelled recolour references, ignoring their materials."""
+    from hashlib import sha256
+    import numpy as np
+    from source_job import MeshHandler
+    handler = MeshHandler(mesh)
+    handler.process()
+    xyz = np.asarray(handler.m_Vertices, dtype="<f4")
+    digest = sha256(xyz.tobytes())
+    for sub in handler.get_triangles():
+        tri = np.asarray(sub, dtype="<i4").reshape(-1, 3)
+        digest.update(len(tri).to_bytes(8, "little"))
+        digest.update(tri.tobytes())
+    return mesh.m_Name.split("(")[0].casefold(), len(xyz), digest.digest()
+
+
+def selected_rigs(env, modules, audit):
+    """Remove reference renderers on the job's private UnityPy view only."""
+    objects = list(env.objects)
+    groups = {}
+    renderers = {}
+    for obj in objects:
+        if obj.type.name != "SkinnedMeshRenderer":
+            continue
+        owner = obj.assets_file
+        if owner.name not in groups:
+            refs = {Path(p).stem.casefold() for p in owner.container if p.lower().endswith(".prefab")}
+            groups[owner.name] = (refs, [])
+        renderers.setdefault(owner.name, []).append(obj)
+    if all(refs and refs.intersection(modules) for refs, _ in groups.values()):
+        return env
+    for owner, instances in renderers.items():
+        for obj in instances:
+            skin = obj.read()
+            mesh = skin.m_Mesh.read()
+            mats = tuple(m.read().m_Name.casefold() for m in skin.m_Materials[:len(mesh.m_SubMeshes)])
+            if mats and mats[0] != "lit":
+                groups[owner][1].append(_surface_key(mesh))
+    hidden = _reference_files(groups, modules)
+    if not hidden:
+        return env
+    audit["referenceRenderers"] = sum(len(renderers[owner]) for owner in hidden)
+    return _Selected(env, [o for o in objects if not (
+        o.type.name == "SkinnedMeshRenderer" and o.assets_file.name in hidden)])
 
 
 def select_renderers(env, modules, fixes, audit):
@@ -91,7 +392,7 @@ def select_renderers(env, modules, fixes, audit):
     if not ({"panels", "prefab"} & fixes):
         return env
     excluded = _switch_exclusions(env, audit) if "panels" in fixes else set()
-    owned, candidates, hidden = set(), [], set()
+    owned, candidates, hidden = {}, [], set()
     objects = list(env.objects)
     selected = set(modules)
     for obj in objects:
@@ -108,11 +409,18 @@ def select_renderers(env, modules, fixes, audit):
             continue
         key = mesh.m_Name.split("(")[0].casefold(), mats
         if refs & selected:
-            owned.add(key)
+            owned.setdefault(key, []).append(mesh)
         elif not refs:
-            candidates.append((obj, key))
-    for obj, key in candidates:
-        if key in owned:
+            candidates.append((obj, key, mesh))
+    # A repeated material on two different ribbons, badges or hair locks
+    # is normal. Avoid decoding mesh buffers except for actual collisions.
+    fingerprints = {}
+    for obj, key, mesh in candidates:
+        if key not in owned:
+            continue
+        if key not in fingerprints:
+            fingerprints[key] = {_surface_key(m) for m in owned[key]}
+        if _surface_key(mesh) in fingerprints[key]:
             hidden.add((obj.assets_file.name, obj.path_id))
     if not hidden:
         return env
@@ -150,6 +458,17 @@ def pivot_matrix(env, mesh_ids):
     if not found or not all(np.allclose(x, found[0], atol=.0001, rtol=0) for x in found):
         raise ValueError("No common hair bind pivot")
     return found[0]
+
+
+def controller_space(center, fixes, audit, get_pivot):
+    """Transform a local controller offset once, including radius overrides."""
+    if "pivot" in fixes and sum(v * v for v in center) < .16:
+        point = tuple(map(float, (get_pivot() @ [*center, 1.])[:3]))
+        if not all(math.isfinite(x) for x in point):
+            raise ValueError("Invalid SCSP hair bind point")
+        audit["centerSource"] = "hairBind"
+        return point
+    return center
 
 
 def reflection(center, radius, meshes, controller, fixes, audit):

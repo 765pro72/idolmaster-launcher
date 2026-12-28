@@ -26,6 +26,7 @@ sealed partial class ScspWardrobeDialog
     Dictionary<string,string> liveIds = new Dictionary<string,string>();
     readonly Dictionary<int, int> concertCounts = new Dictionary<int, int>();
     DateTime liveTime;
+    long liveSize;
     sealed class NextLook {
         public string Id, SelectedId, Game;
         public bool Direct;
@@ -43,11 +44,14 @@ sealed partial class ScspWardrobeDialog
         UpdateActions();
     }
 
-    int PrepareLook(string id, int part) {
-        int slots = 0;
-        string response = Profile(part == 0 ? "prepare" : "publish", id);
-        if (part == 0 && (!Int32.TryParse(response, out slots) || (slots & ~15) != 0))
+    int PrepareLook(ref string id, int part) {
+        if (part > 1) { Profile("publish", id); return 0; }
+        int slots;
+        var response = Profile(part == 0 ? "prepare-live" : "dress-live", id).Split('|');
+        if (response.Length != 2 || !Int32.TryParse(response[0], out slots) || (slots & ~15) != 0 ||
+            !Regex.IsMatch(response[1], @"\Arig_[a-f0-9]{1,16}\z"))
             throw new InvalidDataException("配饰检查失败，未应用造型");
+        id = response[1];
         return slots;
     }
 
@@ -62,7 +66,7 @@ sealed partial class ScspWardrobeDialog
         UpdateActions();
         feedback = status.Text = "正在准备演出造型…";
         try {
-            next.Slots = await Task.Run(() => PrepareLook(next.Id, next.Part));
+            next.Slots = await Task.Run(() => PrepareLook(ref next.Id, next.Part));
             if (IsDisposed || Disposing) return;
             if (Selected == null || !Selected.Ready || Selected.card.id != next.SelectedId ||
                 parts.SelectedIndex != next.Part || !Running(next.GameId)) {
@@ -140,17 +144,22 @@ sealed partial class ScspWardrobeDialog
 
     void ReadLiveIndex() {
         var file = Path.Combine(Path.GetDirectoryName(desktop), "LiveLibrary", "live-cards.json");
-        DateTime stamp = File.GetLastWriteTimeUtc(file);
-        if (stamp == liveTime) return;
-        var next = File.Exists(file) ? json.Deserialize<LiveIndex>(ReadText(file)) : null;
+        var info = new FileInfo(file);
+        DateTime stamp = info.LastWriteTimeUtc;
+        long length = info.Exists ? info.Length : 0;
+        if (stamp == liveTime && length == liveSize) return;
+        var next = info.Exists ? json.Deserialize<LiveIndex>(ReadText(file)) : null;
         var entries = (next == null ? null : next.mapping) ?? new Dictionary<string,string>();
         liveIds = entries.Where(kv => Regex.IsMatch(kv.Value ?? "", @"\Arig_[0-9a-f]{16}\z"))
                          .ToDictionary(kv => kv.Key, kv => kv.Value);
         liveTime = stamp;
+        liveSize = length;
         UpdateLiveSummary();
         if (filter.SelectedIndex == 3 || filter.SelectedIndex == 4) FilterRows();
         else {
-            UpdateSelectionCaption();
+            // Sync can replace the model while the static row stays selected.
+            if (Selected != null && Selected.Ready && !Selected.Person) SelectItem();
+            else UpdateSelectionCaption();
             list.Invalidate();
         }
     }
@@ -190,7 +199,7 @@ sealed partial class ScspWardrobeDialog
 
     Look SourceLook(Look item) {
         if (item == null || !item.Person) return item;
-        return rows.FirstOrDefault(r => !r.Person && r.Ready &&
+        return rows.FirstOrDefault(r => !r.Person && !r.modelOnly && r.Ready &&
             r.module == item.module && r.character == item.character);
     }
 
@@ -320,6 +329,13 @@ sealed partial class ScspWardrobeDialog
     void ShowOptions() {
         var options = new ContextMenuStrip { ShowImageMargin = false };
         options.Items.Add("刷新舞台人物", null, delegate { PollStage(true); });
+        if (enabledProfile && gameRoot.Length > 0) {
+            bool smooth = File.Exists(Path.Combine(gameRoot, "GakuActors", "stage-pass-fit-before.json"));
+            var mode = options.Items.Add(smooth ? "闪耀色彩 · 恢复原始效果" : "闪耀色彩 · 开启流畅模式",
+                null, delegate { SwitchHair(!smooth); });
+            mode.Enabled = waitingLook == null;
+            mode.ToolTipText = "流畅模式关闭额外的发丝碰撞和动态反光，部分高负载服装停用额外裙摆模拟。下次应用造型生效。";
+        }
         bool direct;
         CardFor(Selected, out direct);
         var available = SourceLook(Selected);
@@ -337,6 +353,21 @@ sealed partial class ScspWardrobeDialog
             else options.Dispose();
         };
         options.Show(more, 0, more.Height + size(4));
+    }
+
+    async void SwitchHair(bool smooth) {
+        if (changingLook || waitingLook != null || !enabledProfile) return;
+        changingLook = true;
+        UpdateActions();
+        try {
+            var message = await Task.Run(() => Profile(smooth ? "smooth" : "original-hair", null));
+            if (!IsDisposed && !Disposing) feedback = status.Text = message;
+        } catch (Exception ex) {
+            if (!IsDisposed && !Disposing) feedback = status.Text = ex.GetBaseException().Message;
+        } finally {
+            changingLook = false;
+            if (!IsDisposed && !Disposing) UpdateActions();
+        }
     }
 
     string Profile(string command, string card) {
@@ -436,7 +467,7 @@ sealed partial class ScspWardrobeDialog
             var result = await Task.Run(delegate {
                 if (!revert && File.Exists(Path.Combine(root, "official-mode.txt")))
                     throw new InvalidOperationException("换装只在本地模式启用");
-                int slots = revert ? 0 : queued != null ? queued.Slots : PrepareLook(id, part);
+                int slots = revert ? 0 : queued != null ? queued.Slots : PrepareLook(ref id, part);
                 using (var client = new GakuStageClient(game)) {
                     if (queued != null) return client.Apply(actor, id, part, false, slots, true);
                     return revert ? client.Apply(actor, "", 0, true) : client.Change(actor, id, part, slots);

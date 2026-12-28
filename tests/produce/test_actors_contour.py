@@ -85,6 +85,34 @@ class Assembly(unittest.TestCase):
         self.assertFalse(info)
         np.testing.assert_array_equal(before, p["v"])
 
+    def test_body_alias_and_collapsed_uv_edge(self):
+        for name in ("body", "M_Body", "bodySkin"):
+            with self.subTest(name=name):
+                p = self.part((14, 0., -.1, .025), (20, -.02, -.11, .029))
+                # The UV seam's two positions weld into a self-edge.
+                p["f"][0] = np.vstack((p["f"][0], [30, 50, 51]))
+                audit = {}
+                contour.fit([self.face, (name, p, np.eye(4), ["00_bodyskin_00_col"], {})], audit)
+                self.assertEqual(audit.get("collarEdges"), [20])
+
+    def test_same_count_lower_boundary_requires_matching_upper_rim(self):
+        for top, expected in ((False, []), (True, [14])):
+            rings = [(14, -.028, -.11, .029)]
+            if top:
+                rings.append((14, 0., -.11, .025))
+            p = self.part(*rings)
+            data = [self.face, ("body", p, np.eye(4), ["01_bodyskin_00_col"], {})]
+            audit = {}
+            contour.fit(data, audit)
+            self.assertEqual(audit.get("collarEdges", []), expected)
+            self.assertEqual(len(list(contour._loops(p, np.zeros(3)))), 1)
+
+    def test_clothing_renderer_sharing_body_name_is_not_skin(self):
+        p = self.part((14, 0., -.11, .025), (18, -.022, -.11, .028))
+        audit = {}
+        contour.fit([self.face, ("body", p, np.eye(4), ["Dress_1234_col"], {})], audit)
+        self.assertFalse(audit)
+
     def test_integrated_costume_retains_one_neck_and_no_baked_head(self):
         p = self.part((6, -.0006, -.12, .024), (8, .04, .17, .04))
         info = {}

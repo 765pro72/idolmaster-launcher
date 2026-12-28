@@ -28,10 +28,13 @@ if __name__ in ("__main__", "__mp_main__"):
 import actors_wardrobe as wardrobe
 import actors_contour as contour
 import actors_repair as repair
+import actors_stage as stage
 from actors_import import load, digest, atomic_json, inspect
 
 KIT_SHA = "31c7229576e8f3126439231d91806c60d9dc54a3d744a94f6070d8548b66b481"
 VERSION = "scsp-direct-1"
+TOE_TIP_DRESS = "m_dress_0143_16stwt_00"
+BOOT_DRESS = "m_dress_2645_09plr5_00"
 REQUIRED = ("SCSP.fbx", "SCSP.scsp", "SCSP.live", "SCSP.hair", "passed.json", "rig.log", "dynamics.json")
 CARD = re.compile(r"rig_[0-9a-f]{1,16}")
 MODULE = re.compile(r"m_(?:head|hair|acce|dress)_[a-z0-9_]{1,80}")
@@ -84,19 +87,41 @@ def strand_aliases(segments, recognize):
     return aliases
 
 
+def _hair_label(name):
+    # Some staff costumes omit the variant in their noise texture name.
+    return re.sub(r"^([0-9]+_hair)_Rnoise$", r"\1_00_Rnoise", name)
+
+
+def _hair_noise(output, bindings):
+    """A shared bundle can contain another character's noise texture."""
+    choices = [p for p in output if p.casefold().endswith("_rnoise.png")]
+    if len(choices) < 2:
+        return output
+    names = {_hair_label(ref.read().m_Name).casefold() + ".png" for ref in bindings if ref}
+    selected = [p for p in choices if p.casefold() in names]
+    if not all(bindings) or len(names) != 1 or len(selected) != 1:
+        raise ValueError("Ambiguous source hair noise texture")
+    return {k: v for k, v in output.items() if k not in choices or k == selected[0]}
+
+
 @lru_cache(maxsize=100)
 def describe(module, files, extensions=False):
     """Obtain the prefab name, display maps and real hair segment names."""
     import UnityPy
-    env = UnityPy.load(*(wardrobe.read_asset(addr, root) for addr, root in files))
+    # All dependencies are in this card's explicitly supplied bundle graph.
+    # Never walk the launcher's working directory looking for another CAB.
+    env = UnityPy.load(*(wardrobe.read_asset(addr, root) for addr, root in files), path="")
     matches = [p for p in env.container if Path(p).stem.lower() == module and p.lower().endswith(".prefab")]
     if len(matches) != 1:
         raise ValueError("Expected one source prefab for " + module)
+    if module.startswith(("m_hair_", "m_acce_")):
+        env = repair.active_state(env, (module,), {})
     output = {}
     segments = set()
     strands = set()
     sources = set()
     albedos = set()
+    noise_maps = []
     if module.startswith(("m_head_", "m_hair_")):
         for obj in env.objects:
             if obj.type.name == "SkinnedMeshRenderer" and module.startswith("m_hair_"):
@@ -122,11 +147,11 @@ def describe(module, files, extensions=False):
                         if diffuse and fields.get("_AngelRingTex"):
                             sources.add((mat.object_reader.assets_file.name, mat.object_reader.path_id))
                             albedos.add(diffuse.read().m_Name.lower() + ".png")
+                            noise_maps.append(fields.get("_NoiseTex"))
             if obj.type.name != "Texture2D":
                 continue
             texture = obj.read()
-            # Some staff costumes omit the variant in their noise texture name.
-            label = re.sub(r"^([0-9]+_hair)_Rnoise$", r"\1_00_Rnoise", texture.m_Name)
+            label = _hair_label(texture.m_Name)
             if not re.fullmatch(r"Hair_RingMask|[a-zA-Z0-9_]+_eye_high|[a-zA-Z0-9_]+_hair_\w+_(?:col|Rnoise)",
                                 label):
                 continue
@@ -150,6 +175,8 @@ def describe(module, files, extensions=False):
                 extras[(mesh.object_reader.assets_file.name, mesh.object_reader.path_id)] = mesh.m_Name
     if len(albedos) == 1:
         output = {k: v for k, v in output.items() if not k.lower().endswith("_col.png") or k.lower() in albedos}
+    if module.startswith("m_hair_"):
+        output = _hair_noise(output, noise_maps)
     return Path(matches[0]).name, output, tuple(sorted(segments)), (strands, sources, extras)
 
 
@@ -305,7 +332,9 @@ def adapted(segments, align, reflection_inputs, optics, *, modules=(), fixes=fro
     import math
     import UnityPy
     audit = {}
+    optics["stage"] = {"recipe": stage.REVISION}
     reference = {}
+    shoes = {}
     if fixes:
         audit["steps"] = sorted(fixes)
         optics["sourceRepair"] = audit
@@ -364,15 +393,14 @@ def adapted(segments, align, reflection_inputs, optics, *, modules=(), fixes=fro
     def local_center(bundles, mesh_ids, radius):
         try:
             center = controller_center(bundles, mesh_ids, radius)
-            if "pivot" in fixes and sum(v * v for v in center) < .16:
-                paths = sorted(bundles.glob("*.bundle"))
-                pivot = repair.pivot_matrix(UnityPy.load(*map(str, paths)), mesh_ids)
-                center = tuple(map(float, (pivot @ [*center, 1.])[:3]))
-                audit["centerSource"] = "hairBind"
-            return center
         except (KeyError, ValueError) as ex:
             if ex.args != (0,) and "Expected one matching hair reflection controller" not in str(ex):
                 raise
+        else:
+            def primary_pivot():
+                paths = sorted(bundles.glob("*.bundle"))
+                return repair.pivot_matrix(UnityPy.load(*map(str, paths)), mesh_ids)
+            return repair.controller_space(center, fixes, audit, primary_pivot)
         # A few prefabs override the material sphere's radius. Re-read the
         # enabled controller belonging to the actual front mesh, never a
         # different character. The SDK still checks transform and bounds.
@@ -395,7 +423,8 @@ def adapted(segments, align, reflection_inputs, optics, *, modules=(), fixes=fro
         owner, data = choices[0]
         optics["controllerRadius"] = data["sphereRadius"]
         if data["baseObject"]["m_PathID"]:
-            return controller_center(bundles, mesh_ids, data["sphereRadius"])
+            center = controller_center(bundles, mesh_ids, data["sphereRadius"])
+            return repair.controller_space(center, fixes, audit, lambda: repair.pivot_matrix(env, mesh_ids))
         # The controller can be bound at instantiation. Only accept the
         # unique named pivot authored in this very same hair prefab.
         pivots = [obj.read() for obj in owner.objects.values() if obj.type.name == "Transform"
@@ -403,7 +432,8 @@ def adapted(segments, align, reflection_inputs, optics, *, modules=(), fixes=fro
         if len(pivots) != 1:
             raise ValueError("The hair prefab has no unique reflection pivot")
         optics["centerSource"] = "hair_boneGp"
-        return live_hair.transform_offset(pivots[0], data["offset"])
+        center = live_hair.transform_offset(pivots[0], data["offset"])
+        return repair.controller_space(center, fixes, audit, lambda: repair.pivot_matrix(env, mesh_ids))
 
     original_load = UnityPy.load
     workspace = import_job.conversion_work
@@ -433,15 +463,24 @@ def adapted(segments, align, reflection_inputs, optics, *, modules=(), fixes=fro
                     raise ValueError(details[:1400]) from ex
                 raise
 
+    def renderers(env):
+        env = repair.selected_rigs(env, modules, optics["stage"])
+        visible = repair.active_state(env, modules, optics["stage"])
+        if "shoes" in fixes and not shoes:
+            shoes.update(repair.shoe_reference(env, visible))
+        env = visible
+        if fixes:
+            env = repair.select_renderers(env, modules, fixes, audit)
+        return env
+
     def source_view(*args, **kwargs):
         if args and not kwargs and all(isinstance(x, str) and x.endswith(".bundle") for x in args):
             # Avoid holding Windows handles into the temporary job until GC.
-            env = UnityPy.Environment()
+            env = UnityPy.Environment(path="")
             for arg in args:
                 p = Path(arg)
                 env.load_file(p.read_bytes(), name=p.name)
-            if fixes:
-                env = repair.select_renderers(env, modules, fixes, audit)
+            env = renderers(env)
             if "gloves" in fixes and not reference:
                 from actors_rig import anchors
                 reference.update(anchors(env))
@@ -461,7 +500,8 @@ def adapted(segments, align, reflection_inputs, optics, *, modules=(), fixes=fro
                     for name, ids in mats.items() if "_backface" in name and len(ids) == 1 and
                     mats.get(name.replace("_backface", "")) == ids}
             return env
-        env = original_load(*args, **kwargs)
+        env = (original_load(*args, path="") if args and not kwargs
+               and all(isinstance(x, bytes) for x in args) else original_load(*args, **kwargs))
         # Restrict the reflection pass to meshes used by this hairstyle.
         # Costume bundles may also contain an unused backHair reference.
         if scanning_hair and len(args) == 1 and isinstance(args[0], bytes) and not kwargs:
@@ -499,15 +539,24 @@ def adapted(segments, align, reflection_inputs, optics, *, modules=(), fixes=fro
                 self.meshes.append(data)
 
         stream = Collector()
+        # export_aligned performs a second pass. Report the final physical
+        # surfaces once, independently of how many passes the exporter ran.
+        for flag in ("accessories", "collarEdges"):
+            optics["stage"].pop(flag, None)
         unity_parts(job, stream, out, game)
+        if "shoes" in fixes:
+            audit["shoeVertices"] = repair.bind_stage_shoes(stream.meshes, shoes)
+        if TOE_TIP_DRESS in modules:
+            optics["stage"]["toeTipVertices"] = repair.fold_toe_tips(stream.meshes)
         count = bind_arm_seams(stream.meshes)
         if count:
             optics["sharedArmWeights"] = count
         records = garment_surfaces(stream.meshes, optics)
         if fixes:
             records = repair.prepare(records, fixes, audit, reference)
-            contour.fit(records, audit)
-            contour.primary_strand(records, audit)
+        records = stage.oral_parts(records, optics["stage"])
+        contour.fit(records, optics["stage"])
+        contour.primary_strand(records, optics["stage"])
         for record in records:
             writer.part(*record)
 
@@ -584,22 +633,13 @@ def adapted(segments, align, reflection_inputs, optics, *, modules=(), fixes=fro
         optics["sharedFallback"] = fallback
 
     def source_part(writer, name, part, matrix, textures, shapes):
-        # Some hairstyles have a cropped crown under their integrated hat.
-        # SCSP's 4-series ornaments may even share a texture with an
-        # independent ribbon. Only hair-weighted sections follow the donor
-        # hair. Keep every original vertex, material plane and skin weight.
-        if any(t.lower().startswith("acce_4") for t in textures):
-            import numpy as np
-            weighted = set(np.asarray(part["i"])[np.asarray(part["w"]) > 0].astype(int))
-            influences = [part["b"][i][0].casefold() for i in weighted]
-            if any(b.startswith("hair") for b in influences):
-                textures = list(textures)
-                for i, tex in enumerate(textures):
-                    if tex.lower().startswith("acce_4"):
-                        label = "ornament_hair_" + tex + "_bound"
-                        head_maps[(name + "/" + tex).casefold()] = (name + "/" + label).casefold()
-                        optics.setdefault("hairAttachments", {})[label] = tex
-                        textures[i] = label
+        before, original = name, textures
+        name, textures = stage.attach(name, part, textures, shapes, optics["stage"], align=align)
+        for old, new in zip(original, textures):
+            if before != name or old != new:
+                head_maps[(before + "/" + old).casefold()] = (name + "/" + new).casefold()
+            if old != new:
+                optics.setdefault("attachmentMaps", {})[new] = old
         # A few line-art meshes omit a vowel when it has no displacement.
         # The live fitter expects all five, otherwise its open-A placeholders
         # survive in closed-mouth channels. Preserve every authored delta.
@@ -620,13 +660,13 @@ def adapted(segments, align, reflection_inputs, optics, *, modules=(), fixes=fro
     def aligned(job, out, game, face=None):
         result = convert(job, out, game, face)
         if align:
-            wardrobe.export_aligned(job, out)
-        for label, tex in optics.get("hairAttachments", {}).items():
+            wardrobe.export_aligned(job, out, renderers=renderers)
+        for label, tex in optics.get("attachmentMaps", {}).items():
             src = out / (tex + ".png")
             dst = out / (label + ".png")
             if (not src.is_file() or src.parent != out or dst.parent != out or dst.exists()
                     or not re.fullmatch("[A-Za-z0-9_-]+", tex)):
-                raise ValueError("Unexpected hair attachment texture")
+                raise ValueError("Unexpected attachment texture")
             shutil.copyfile(src, dst)
         return result
 
@@ -671,7 +711,7 @@ def adapted(segments, align, reflection_inputs, optics, *, modules=(), fixes=fro
 def eye_lighting(items):
     import scsp_materials
     import UnityPy
-    env = UnityPy.load(*(wardrobe.read_asset(*item) for item in items))
+    env = UnityPy.load(*(wardrobe.read_asset(*item) for item in items), path="")
     names, numbers = set(), {}
     for obj in env.objects:
         if obj.type.name != "Material":
@@ -728,7 +768,7 @@ def assemble(desktop, job, row, materials, revision, *, fixes=frozenset()):
     if row.get("align"):
         from actors_rig import repair_unused
         import UnityPy
-        env = UnityPy.Environment()
+        env = UnityPy.Environment(path="")
         for path in source.iterdir():
             env.load_file(path.read_bytes(), name=path.name)
         repair_unused(env, source)
@@ -756,6 +796,7 @@ def verify(source, card):
         raise ValueError("Missing SCSP performance profile")
     if not all((source / name).is_file() and (source / name).stat().st_size for name in REQUIRED):
         raise ValueError("Incomplete performance card")
+    stage.check_files(source, card.get("localLighting", {}))
     passed = load(source / "passed.json")
     dynamics = load(source / "dynamics.json")
     if (len(passed["poses"]) < 2 or len(dynamics) != 1 or dynamics[0]["poses"] < 2
@@ -772,10 +813,18 @@ def verify(source, card):
 
 def revision_of(row, materials):
     modules = row["modules"] + row["card"].get("accessories", [])
-    identity = [VERSION, row["key"], row["module"], bool(row.get("align")),
+    identity = [VERSION, stage.REVISION, row["key"], row["module"], bool(row.get("align")),
                 [[k, sorted(addr for addr, _ in materials[k])] for k in modules]]
     if re.search(r"_4[0-9]{4}$", row["modules"][1]):
         identity.append("hair-accessories-1")
+    if any(module.startswith("m_acce_7") for module in modules):
+        identity.append("animated-dentition-1")
+    if row.get("align"):
+        identity.append("facial-outline-1")
+    if TOE_TIP_DRESS in modules:
+        identity.append("toe-parent-1")
+    if BOOT_DRESS in modules:
+        identity.append("boot-flex-2")
     return sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()[:16]
 
 
@@ -786,6 +835,9 @@ def reuse(library, row, revision):
     card = load(path)
     folder = library / "ExternalModels" / revision
     if (card.get("localRecipe") != VERSION or card.get("localModule") != row["module"]
+            or card.get("localOriginal") != row["card"]["id"]
+            or card.get("localModules") != row["modules"] + row["card"].get("accessories", [])
+            or card.get("localLighting", {}).get("stage", {}).get("recipe") != stage.REVISION
             or Path(card["source"]) != folder / "SCSP.fbx" or not folder.resolve().is_relative_to(library)):
         raise ValueError("Unexpected existing card " + path.name)
     stats = verify(folder, card)
@@ -799,7 +851,9 @@ def reuse(library, row, revision):
 def build(desktop, library, row, materials):
     if not CARD.fullmatch(row["card"]["id"]):
         raise ValueError("Unexpected base card id")
-    revision = revision_of(row, materials)
+    revision = source_revision(row, materials)
+    if not revision:
+        raise FileNotFoundError("Incomplete SCSP model dependencies")
     previous = reuse(library, row, revision)
     if previous:
         return previous
@@ -839,11 +893,17 @@ def _publish(desktop, library, row, materials, revision, fixes):
         directory = Path(card["source"]).parent.resolve(strict=True)
         if directory.parent != work / "ExternalModels":
             raise ValueError("Unexpected package output location")
+        stage.bind_makeup(Path(card["source"]), parts, optics["stage"])
+        card["localLighting"] = optics
         stats = verify(directory, card)
         if fixes:
             stats["repaired"] = sorted(fixes)
         check = inspect(desktop, index)[result["id"]]
         stats["slots"] = int(check["mask"]) & 15
+        if (not (check["mask"] & wardrobe.BODY) and check["canFace"] and check["canHair"]
+                and "shoes" not in fixes and any(state.get("name") == "Shoes"
+                for state in optics["stage"].get("outfitStates", {}).values())):
+            raise RejectedSource("Check the switched shoe bindings", "shoes")
         if not (check["mask"] & wardrobe.BODY and check["canFace"] and check["canHair"]):
             raise ValueError("The source does not support full-body attachment")
         target = library / "ExternalModels" / revision
@@ -903,7 +963,7 @@ def read_inputs(desktop, selected):
         yield row, materials
 
 
-def save_manifest(library, results, roster, errors):
+def save_manifest(library, results, roster, errors, publication=None):
     cards = {module: item for module, item in results.items() if "card" in item}
     mapping = {item["original"]: item["card"]["id"] for item in cards.values()}
     for entry in roster:
@@ -912,6 +972,9 @@ def save_manifest(library, results, roster, errors):
             mapping[entry["id"]] = item["card"]["id"]
     dest = library / "live-cards.json"
     payload = dict(recipe=VERSION, cards=cards, mapping=mapping, errors=errors)
+    if publication is not None:
+        publication["live"] = payload
+        return
     if not dest.is_file() or load(dest) != payload:
         atomic_json(dest, payload)
 
@@ -938,7 +1001,22 @@ def current_result(library, previous, row, revision):
         return False
 
 
-def convert(desktop, only, roster_only, workers, *, incremental=False, notify=None):
+def pending_result(library, previous, row):
+    """Keep a verified matching performance card during a partial cache update."""
+    if not previous or previous.get("module") != row["module"]:
+        return False
+    key = previous.get("card", {}).get("id", "")
+    if not re.fullmatch(r"rig_[a-f0-9]{16}", key) or not current_result(library, previous, row, key[4:]):
+        return False
+    try:
+        verified = reuse(library, row, key[4:])
+        return bool(verified and verified.get("slots") == previous["card"].get("slots")
+                    and verified.items() <= previous["card"].items())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return False
+
+
+def convert(desktop, only, roster_only, workers, *, incremental=False, notify=None, publication=None):
     from actors_sync import single_writer
 
     check_kit(desktop)
@@ -956,7 +1034,8 @@ def convert(desktop, only, roster_only, workers, *, incremental=False, notify=No
             shutil.copyfile(desktop / reference.name, reference)
         if digest(reference) != wardrobe.REFERENCE_SHA:
             raise ValueError("Mismatched external reference")
-        all_rows = {item["module"]: item for item in load(desktop / "local-wardrobe.json")["outfits"]
+        preview = publication["preview"] if publication is not None else load(desktop / "local-wardrobe.json")
+        all_rows = {item["module"]: item for item in preview["outfits"]
                     if item["status"] == "ready" and item.get("card")}
         selected = {k: v for k, v in all_rows.items() if (not only or k in only) and (not roster_only or k in default)}
         if not selected or set(only) - selected.keys():
@@ -976,13 +1055,19 @@ def convert(desktop, only, roster_only, workers, *, incremental=False, notify=No
         # Keep the stamp independent of Git's Windows newline settings.
         adapter = sha256(b"\0".join(p.read_text(encoding="utf8").encode("utf8") for p in (
             Path(__file__), Path(wardrobe.__file__), Path(repair.__file__), Path(contour.__file__),
-            Path(__file__).with_name("actors_rig.py")))).hexdigest()
+            Path(stage.__file__), Path(__file__).with_name("actors_rig.py")))).hexdigest()
         for row, mats in read_inputs(desktop, selected):
             key = row["module"]
-            if row.get("retained"):
-                continue
             version = source_revision(row, mats)
             revisions[key] = version
+            if row.get("retained") or not version:
+                retained = pending_result(library, results.get(key), row)
+                if not retained:
+                    results.pop(key, None)
+                errors[key] = dict(module=key, error="Waiting for SCSP model dependencies",
+                                   original=row["card"]["id"], revision=version, adapter=adapter,
+                                   retry=True, retained=retained)
+                continue
             if incremental and current_result(library, results.get(key), row, version):
                 errors.pop(key, None)
                 continue
@@ -996,7 +1081,10 @@ def convert(desktop, only, roster_only, workers, *, incremental=False, notify=No
         if notify:
             notify(0, len(jobs))
         if not jobs:
-            save_manifest(library, results, roster, errors)
+            save_manifest(library, results, roster, errors, publication)
+            if publication is not None:
+                from actors_sync import publish_pair
+                publish_pair(desktop, library, publication)
             return len(set(selected).intersection(errors))
         for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
             os.environ[name] = "1"
@@ -1009,17 +1097,23 @@ def convert(desktop, only, roster_only, workers, *, incremental=False, notify=No
                     results[module] = value
                     errors.pop(module, None)
                 else:
-                    results.pop(module, None)
                     value.update(revision=revisions[module], adapter=adapter,
                                  retry=value["error"].startswith(("OSError:", "PermissionError:", "FileNotFoundError:")))
+                    if value["retry"] and pending_result(library, results.get(module), selected[module]):
+                        value["retained"] = True
+                    else:
+                        results.pop(module, None)
                     errors[module] = value
                     print("CHECK", module, value["error"][:410], value["detail"][-180:], flush=True)
                 if notify:
                     notify(i, len(pending))
                 if i <= 4 or i % 10 == 0 or i == len(pending):
-                    save_manifest(library, results, roster, errors)
+                    save_manifest(library, results, roster, errors, publication)
                     print(i, "/", len(pending), "ready", len(results), "review", len(errors),
                           "elapsed", round(time.monotonic() - started), "s", flush=True)
+        if publication is not None:
+            from actors_sync import publish_pair
+            publish_pair(desktop, library, publication)
         return len(set(selected).intersection(errors))
 
 

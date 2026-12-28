@@ -109,6 +109,92 @@ def check_current(game):
         raise ValueError("衣橱尚未接入，请在游戏关闭时启用换装")
 
 
+FAST_HAIR = {"strandContact": False, "reflectionGain": 0.0}
+
+
+def _unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("换装配置存在重复字段，请检查 TranslatorFit.json")
+    return obj
+
+
+def tune_hair(folder, fast):
+    """Limit the workaround to SCSP attachments in the v1.1.0 host."""
+    path = plain(folder, "TranslatorFit.json")
+    backup = plain(folder, "stage-pass-fit-before.json")
+    raw = path.read_bytes() if path.exists() else b'{"version":1}'
+    cfg = json.loads(raw, object_pairs_hook=_unique)
+    if type(cfg) is not dict or cfg.get("version") != 1 or len(raw) > 65536:
+        raise ValueError("不支持的换装配置版本")
+    scope = cfg.setdefault("sources", {}).setdefault("SCSP", {})
+    if type(scope) is not dict:
+        raise ValueError("SCSP 配置格式异常")
+    current = {k: scope[k] for k in FAST_HAIR if k in scope}
+    if fast:
+        if backup.exists():
+            if current == FAST_HAIR:
+                return "流畅模式已开启"
+            raise ValueError("检测到手动调整，已保留现有发丝设置")
+        change = dict(FAST_HAIR)
+    else:
+        if not backup.is_file():
+            return "当前没有需要还原的流畅模式设置"
+        original = json.loads(backup.read_bytes(), object_pairs_hook=_unique)
+        old = original.get("sources", {}).get("SCSP", {})
+        change = {k: old[k] for k in FAST_HAIR if k in old}
+        if current != FAST_HAIR and current != change:
+            raise ValueError("检测到手动调整，已保留现有发丝设置")
+    for key in FAST_HAIR:
+        scope.pop(key, None)
+    scope.update(change)
+    encoded = json.dumps(cfg, ensure_ascii=False, allow_nan=False, indent=2).encode()
+    if len(encoded) > 65536:
+        raise ValueError("配置超过插件读取上限，未写入")
+    if path.exists() and path.read_bytes() != raw:
+        raise ValueError("配置刚被其他程序修改，请重试")
+    if fast:
+        with backup.open("xb") as out:
+            out.write(raw)
+    try:
+        atomic_json(path, cfg)
+    except Exception:
+        if fast:
+            backup.unlink(missing_ok=True)
+        raise
+    if not fast:
+        backup.unlink()
+    return ("已开启流畅模式" if fast else "已还原发丝设置") + "，下次应用造型生效"
+
+
+def verified_slots(library, manifest, card):
+    """Reuse Fit's mask only for a verified, published full-body LIVE model.
+
+    The caller has already validated the actual FBX digest, motion report and
+    material files. Never use the preview mask or infer slots from a filename.
+    """
+    from actors_live import VERSION, stage
+    slots = card.get("localSlots")
+    module, original = card.get("localModule"), card.get("localOriginal")
+    if (type(slots) is not int or not 0 <= slots <= 15 or not module or not original
+            or card.get("localRecipe") != VERSION
+            or card.get("localLighting", {}).get("stage", {}).get("recipe") != stage.REVISION
+            or Path(card["source"]) != library / "ExternalModels" / manifest.stem[4:] / "SCSP.fbx"):
+        return None
+    index = plain(library, "live-cards.json")
+    if not index.is_file():
+        return None
+    data = load(index)
+    record = data.get("cards", {}).get(module, {})
+    stats = record.get("card", {})
+    if (data.get("recipe") == VERSION and module not in data.get("errors", {})
+            and record.get("module") == module and record.get("original") == original
+            and data.get("mapping", {}).get(original) == stats.get("id") == manifest.stem
+            and type(stats.get("slots")) is int and stats["slots"] == slots):
+        return slots
+    return None
+
+
 def accessory_slots(desktop, manifest):
     # Ask the same Fit indexer as the desktop. A filename alone does not
     # establish that a given material is separable or weighted to the head.
@@ -126,7 +212,27 @@ def accessory_slots(desktop, manifest):
         return data["mask"] & 15
 
 
-def publish(desktop, game, key, with_slots=False):
+# Only kits measured on stage. Keep the original card available to other clients.
+HEAVY_SKIRTS = frozenset(("m_dress_0858_19gcrv_00", "m_dress_0859_19angc_00",
+                         "m_dress_0689_15tnki_00", "m_dress_0195_11sfex_00"))
+
+
+def playback_variant(folder, key, card):
+    if (card.get("game") != "SCSP" or card.get("localModule") not in HEAVY_SKIRTS
+            or "dynamicSkirt" in card or not plain(folder, "stage-pass-fit-before.json").is_file()):
+        return key, card
+    path = plain(folder, "TranslatorFit.json")
+    if not path.is_file():
+        return key, card
+    scope = json.loads(path.read_bytes(), object_pairs_hook=_unique).get("sources", {}).get("SCSP", {})
+    if any(scope.get(k) != v for k, v in FAST_HAIR.items()):
+        return key, card
+    fast = dict(card, dynamicSkirt=False)
+    fingerprint = json.dumps([key, fast], sort_keys=True, allow_nan=False).encode()
+    return "rig_" + sha256(fingerprint).hexdigest()[:16], fast
+
+
+def publish(desktop, game, key, with_slots=False, playback=False):
     """Register one card in the active profile without overwriting another card."""
     if not re.fullmatch(r"rig_[a-f0-9]{1,16}", key or ""):
         raise ValueError("无法识别所选造型")
@@ -140,15 +246,22 @@ def publish(desktop, game, key, with_slots=False):
         models = plain(library, "ExternalModels")
         if not source.is_relative_to(models) or source.name != "SCSP.fbx" or card["game"] != "SCSP":
             raise ValueError("无法定位此搭配的 SCSP 模型")
+        slots = None
         if library != desktop:
             from actors_live import verify
             verify(source.parent, card)
-        slots = accessory_slots(desktop, manifest) if with_slots else None
+            if with_slots:
+                slots = verified_slots(library, manifest, card)
+        if with_slots and slots is None:
+            slots = accessory_slots(desktop, manifest)
+        if playback:
+            key, card = playback_variant(plain(game, "GakuActors"), key, card)
+        result = (slots or 0, key) if playback else slots
         destination = plain(game, "GakuActors/External/" + key + ".json")
         if destination.exists():
             if load(destination) != card:
                 raise ValueError("同名搭配已发生变化，旧文件保留")
-            return slots
+            return result
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
                                          dir=destination.parent, suffix=".tmp") as f:
             tmp = Path(f.name)
@@ -157,7 +270,7 @@ def publish(desktop, game, key, with_slots=False):
             tmp.rename(destination)
         finally:
             tmp.unlink(missing_ok=True)
-        return slots
+        return result
     raise FileNotFoundError("没有匹配的演出卡，请先同步衣橱")
 
 
@@ -278,7 +391,8 @@ def convert_selected(desktop, key):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("desktop", type=Path)
-    parser.add_argument("action", choices=("enable", "restore", "publish", "prepare", "convert"))
+    parser.add_argument("action", choices=("enable", "restore", "publish", "prepare", "convert",
+                                           "smooth", "original-hair", "prepare-live", "dress-live"))
     parser.add_argument("--card")
     args = parser.parse_args()
     desktop = args.desktop.resolve(strict=True)
@@ -287,7 +401,14 @@ def main():
             print(convert_selected(desktop, args.card))
             return 0
         game = game_folder(desktop)
-        if args.action == "prepare":
+        if args.action in ("smooth", "original-hair"):
+            check_current(game)
+            print(tune_hair(plain(game, "GakuActors"), args.action == "smooth"))
+        elif args.action in ("prepare-live", "dress-live"):
+            slots, key = publish(desktop, game, args.card, with_slots=args.action == "prepare-live",
+                                 playback=True)
+            print(f"{slots}|{key}")
+        elif args.action == "prepare":
             print(publish(desktop, game, args.card, with_slots=True))
         elif args.action == "publish":
             publish(desktop, game, args.card)

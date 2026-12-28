@@ -23,6 +23,9 @@ def _loops(part, center, limit=.055):
     point = point.ravel()
     edges = np.stack((tris.ravel(), np.roll(tris, -1, axis=1).ravel()), axis=1)
     pairs = point[edges]
+    # A sub-pixel split can collapse to a single point after welding. It
+    # must not create a second outgoing edge at a valid collar vertex.
+    pairs = pairs[pairs[:, 0] != pairs[:, 1]]
     _, first, count = np.unique(np.sort(pairs, axis=1), axis=0, return_index=True, return_counts=True)
     forward, duplicate = {}, set()
     for a, b in pairs[first[count == 1]].tolist():
@@ -46,11 +49,30 @@ def _loops(part, center, limit=.055):
             break
 
 
-def _seal(part, shapes, ids):
+def _edge_material(part, ids, point):
+    """Find the one submesh that owns every directed edge of an opening."""
+    import numpy as np
+    boundary = set(zip(point[ids], point[np.roll(ids, -1)]))
+    matches = []
+    for i, submesh in enumerate(part["f"]):
+        source = np.asarray(submesh, dtype=int).reshape(-1, 3)
+        # Earlier closures in this same pass can have appended centroids.
+        faces = point[source[(source < len(point)).all(axis=1)]]
+        edges = set(zip(faces.ravel(), np.roll(faces, -1, axis=1).ravel()))
+        if boundary <= edges:
+            matches.append(i)
+    if len(matches) != 1:
+        raise ValueError("Ambiguous neck material")
+    return matches[0]
+
+
+def _seal(part, shapes, ids, material=None):
     """Close the internal edge underneath a collar, retaining the outside wall."""
     import numpy as np
 
-    if len(part["f"]) != 1:
+    if material is None and len(part["f"]) == 1:
+        material = 0
+    if material is None or not 0 <= material < len(part["f"]):
         raise ValueError("Ambiguous neck material")
     for attr in ("v", "normals", "uv", "i", "w"):
         if part.get(attr) is not None:
@@ -60,7 +82,7 @@ def _seal(part, shapes, ids):
     mid[1] = v[ids, 1].min() - .003
     j = len(v)
     triangles = np.column_stack((np.roll(ids, -1), ids, np.full(len(ids), j)))
-    part["f"][0] = np.vstack((np.asarray(part["f"][0]).reshape(-1, 3), triangles))
+    part["f"][material] = np.vstack((np.asarray(part["f"][material]).reshape(-1, 3), triangles))
     part["v"] = np.vstack((v, mid))
     if part.get("normals") is not None:
         normal = np.cross(v[triangles[:, 0]] - mid, v[triangles[:, 1]] - mid).sum(axis=0)
@@ -160,7 +182,8 @@ def _bridge(part, ids, point, target):
 def fit(parts, audit):
     import numpy as np
 
-    faces = [p for name, p, *_ in parts if name.casefold() == "face"]
+    faces = [p for name, p, _, tex, _ in parts if name.casefold() == "face"
+             and not any(t.casefold().startswith("acce_") for t in tex)]
     if len(faces) != 1:
         return
     face = faces[0]
@@ -185,7 +208,8 @@ def fit(parts, audit):
             _bridge(p, *coarse[0], target)
             audit["uniform"] = "mannequin"
             continue
-        if not name.casefold().startswith("bodyskin") or not any("bodyskin" in t.lower() for t in textures):
+        if (not (name.casefold().startswith("bodyskin") or name.casefold() in {"body", "m_body"})
+                or not any("bodyskin" in t.lower() for t in textures)):
             continue
         neck = [j for j, (b, _, _) in enumerate(p["b"]) if b in ("Head", "Neck")]
         if not neck:
@@ -193,24 +217,36 @@ def fit(parts, audit):
         v = np.asarray(p["v"], dtype=float)
         weights = (np.asarray(p["w"]) * np.isin(p["i"], neck)).sum(axis=1)
         # Align the existing upper edge before appending any lower vertices.
-        for ix, point in sorted(_loops(p, center), key=lambda pair: len(pair[0]) != len(target)):
+        paired = False
+        rings = sorted(_loops(p, center), key=lambda pair: -v[pair[0], 1].mean())
+        for ix, point in rings:
             if len(ix) == len(target):
                 dist = np.linalg.norm(v[ix, None] - target[None], axis=2)
                 best = dist.argmin(axis=1)
                 gap = dist.min(axis=1).max()
-                if len(set(best)) == len(ix) and .00012 < gap < .0025:
-                    for i, j in zip(ix, best):
-                        v[point == point[i]] = target[j]
-                    p["v"] = v
-                    audit["neckGapMm"] = round(float(gap * 1000), 4)
-                continue
+                if len(set(best)) == len(ix) and gap < .0025:
+                    paired = True
+                    if gap > .00012:
+                        for i, j in zip(ix, best):
+                            v[point == point[i]] = target[j]
+                        p["v"] = v
+                        audit["neckGapMm"] = round(float(gap * 1000), 4)
+                    continue
+                # Some coats use the same vertex count for both rims. Require
+                # an actual matching upper rim, and a fully separate lower one.
+                if not paired or v[ix, 1].max() >= target[:, 1].min() - .002:
+                    continue
             # Use only compact, neck-weighted lower rings hidden by clothing.
             # A wide shoulder opening, separate decoration or jaw is left alone.
             local = v[ix] - center
-            if (len(ix) >= 16 and weights[ix].min() >= .55 and local[:, 1].min() > -.042
+            if ((len(ix) >= 16 or len(ix) == len(target)) and weights[ix].min() >= .55
+                    and local[:, 1].min() > -.042
                     and v[ix, 1].mean() < target[:, 1].mean() - .004
                     and np.abs(local[:, 0]).max() < .042 and np.abs(local[:, 2]).max() < .047):
-                _seal(p, shapes, ix)
+                material = _edge_material(p, ix, point) if len(p["f"]) > 1 else 0
+                if "bodyskin" not in textures[material].casefold():
+                    continue
+                _seal(p, shapes, ix, material)
                 audit.setdefault("collarEdges", []).append(len(ix))
 
 
@@ -223,7 +259,7 @@ def primary_strand(parts, audit):
         return
     for i, (name, _, _, textures, _) in enumerate(parts[:index]):
         if name.lower().startswith("emission_") or any(
-                t.lower().startswith(("acce_4", "ornament_hair_")) for t in textures):
+                t.lower().startswith(("acce_", "ornament_hair_")) for t in textures):
             parts.insert(i, parts.pop(index))
             audit["firstStrand"] = parts[i][0]
             return
